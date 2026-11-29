@@ -3,20 +3,16 @@
 Learned continuous statistics: per (regime, family) an EMA mean of validated
 after-cost marginal advantage and an EMA variance (uncertainty).
 5 regimes x 3 families x 2 = 30 continuous adaptive statistics, plus 15 integer
-observation counters = 45 stored scalars. These are interpretable statistical
-states, NOT neural-network weights. parameter_count() reports the 30 continuous
-statistics; counter_count()/state_scalar_count() report the rest explicitly.
+observation counters = 45 stored scalars. NOT neural-network weights.
 
-Weight rule: softmax over families of [log(prior) + clip(beta*conf, -cap, cap)]
-where conf = (n/(n+k)) * mean / sqrt(var+floor). Below min_samples the tilt is
-zero (pure pre-registered prior). Updates use only validated, finite observations
-from completed horizons, tagged with the PREDICTION-TIME regime supplied by the
-caller. Never learns from self-confidence, unverified fills, or future info.
+Updates use only validated, finite observations from completed horizons, tagged
+with the PREDICTION-TIME regime supplied by the caller. Duplicate observation_id
+is rejected; chronology regression (as_of earlier than the last update) is
+rejected. Never learns from self-confidence, unverified fills, or future info.
 
 Outputs family selection weights only. Cannot grant model allocation authority
-(contribution trackers still gate) and cannot modify the Risk Kernel/hard limits.
-State persists/restores deterministically; corrupt or future-dated state is
-rejected (chronological protection).
+and cannot modify the Risk Kernel. State persists/restores deterministically;
+corrupt or future-dated state is rejected (chronological protection).
 """
 from __future__ import annotations
 
@@ -49,6 +45,7 @@ class AdaptiveFamilyWeights:
     _mean: dict = field(default_factory=dict)
     _var: dict = field(default_factory=dict)
     _n: dict = field(default_factory=dict)
+    _seen_obs: set = field(default_factory=set)
     _last_update_utc: str | None = field(default=None, repr=False)
 
     def __post_init__(self):
@@ -79,11 +76,16 @@ class AdaptiveFamilyWeights:
         return datetime.now(timezone.utc).isoformat(timespec="seconds")
 
     def update_from_observation(self, regime: str, family: str, value: float,
-                                  as_of: str | None = None) -> bool:
+                                  as_of: str | None = None,
+                                  observation_id: str | None = None) -> bool:
         if regime not in REGIMES or family not in FAMILIES:
             return False
         if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value):
             return False
+        if observation_id is not None and observation_id in self._seen_obs:
+            return False  # duplicate observation: never count twice
+        if as_of is not None and self._last_update_utc is not None and as_of < self._last_update_utc:
+            return False  # chronology regression
         key = (regime, family)
         lam = self.ema_lambda
         prev = self._mean[key]
@@ -91,6 +93,8 @@ class AdaptiveFamilyWeights:
         resid = float(value) - prev
         self._var[key] = max(self.var_floor, (1.0 - lam) * self._var[key] + lam * resid * resid)
         self._n[key] += 1
+        if observation_id is not None:
+            self._seen_obs.add(observation_id)
         self._last_update_utc = as_of if as_of else self._now_utc_iso()
         return True
 
@@ -148,12 +152,6 @@ class AdaptiveFamilyWeights:
 
     @classmethod
     def load(cls, path: str, *, as_of: str | None = None) -> "AdaptiveFamilyWeights":
-        """Load saved state, rejecting future-dated snapshots.
-
-        If as_of is supplied (ISO-8601 UTC), any saved state with a
-        last_update_utc strictly after as_of is rejected with
-        ADAPTIVE_STATE_FUTURE_DATED.
-        """
         if not os.path.exists(path):
             return cls()
         with open(path) as fh:

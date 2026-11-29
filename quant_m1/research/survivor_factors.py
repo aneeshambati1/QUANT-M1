@@ -18,7 +18,6 @@ from typing import Dict, Optional
 import numpy as np
 import pandas as pd
 
-
 FACTOR_FAMILIES = {
     "options_informed": ["SmileSlope", "dCPVolSpread", "CPVolSpread"],
     "earnings_events": ["AnnouncementReturn", "EarningsStreak", "ChangeInRecommendation"],
@@ -59,12 +58,10 @@ REGIME_FAMILY_WEIGHTS = {
     },
 }
 
-
 def load_survivor_factors(path: str = "evidence/survivor_factors.csv") -> pd.DataFrame:
     """Load pre-computed survivor factor returns."""
     df = pd.read_csv(path, index_col=0, parse_dates=True)
     return df.sort_index()
-
 
 def compute_factor_signals(factors: pd.DataFrame, lookback: int = 12) -> Dict[str, float]:
     """Compute trailing factor momentum/strength signals.
@@ -86,11 +83,9 @@ def compute_factor_signals(factors: pd.DataFrame, lookback: int = 12) -> Dict[st
             signals[col] = cum
     return signals
 
-
 def select_family_weights(regime: str) -> Dict[str, float]:
     """Get pre-registered family weights for a regime."""
     return dict(REGIME_FAMILY_WEIGHTS.get(regime, REGIME_FAMILY_WEIGHTS["unknown"]))
-
 
 def blend_factor_signals(signals: Dict[str, float], regime: str) -> Dict[str, float]:
     """Blend individual factor signals into family-level scores."""
@@ -106,11 +101,9 @@ def blend_factor_signals(signals: Dict[str, float], regime: str) -> Dict[str, fl
         family_scores[family] = avg_signal * weight
     return family_scores
 
-
 def rank_families(family_scores: Dict[str, float]) -> list:
     """Rank families by blended score, descending."""
     return sorted(family_scores.items(), key=lambda x: x[1], reverse=True)
-
 
 def factor_integration_report(factors: pd.DataFrame, regime: str = "unknown") -> dict:
     """Generate a research report on current factor effectiveness."""
@@ -130,3 +123,36 @@ def factor_integration_report(factors: pd.DataFrame, regime: str = "unknown") ->
         "phase2_enabled": False,
         "disclosure": "Research reference only. Pre-built academic LS portfolios. Not directly tradeable.",
     }
+
+
+def load_survivors_safe(path):
+    """Fail-closed survivor loader: canonical UTC, duplicates/invalid -> None."""
+    if path is None:
+        return None
+    try:
+        df = pd.read_csv(path, index_col=0)
+    except (FileNotFoundError, OSError, ValueError, pd.errors.ParserError, pd.errors.EmptyDataError):
+        return None
+    if df is None or df.empty:
+        return None
+    try:
+        idx = pd.to_datetime(df.index, errors="raise", utc=True)
+    except (ValueError, TypeError, OverflowError):
+        return None
+    if idx.has_duplicates:
+        return None
+    df = df.copy(); df.index = idx; df = df.sort_index()
+    return df if df.index.is_monotonic_increasing else None
+
+
+def survivors_before(df, cutoff):
+    """Strict PIT: survivor_timestamp < decision_timestamp (UTC by instant)."""
+    if df is None:
+        return None
+    t = pd.Timestamp(cutoff)
+    t = t.tz_localize("UTC") if t.tzinfo is None else t.tz_convert("UTC")
+    idx = df.index
+    idx = idx.tz_localize("UTC") if idx.tz is None else idx.tz_convert("UTC")
+    mask = idx < t
+    out = df.loc[mask]; out.index = idx[mask]
+    return out

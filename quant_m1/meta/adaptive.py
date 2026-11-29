@@ -2,20 +2,19 @@
 
 Learned continuous statistics: per (regime, family) an EMA mean of validated
 after-cost marginal advantage and an EMA variance (uncertainty).
-5 regimes x 3 families x 2 = 30 continuous adaptive statistics, plus 15 integer
+5 regimes x 3 families x 2 = 30 continuous adaptive statistics, plus 15
 observation counters = 45 stored scalars. These are interpretable statistical
-states, NOT neural-network weights. parameter_count() reports the 30 continuous
-statistics; counter_count()/state_scalar_count() report the rest explicitly.
+states, NOT neural-network weights.
 
-Weight rule: softmax over families of [log(prior) + clip(beta*conf, -cap, cap)]
-where conf = (n/(n+k)) * mean / sqrt(var+floor). Below min_samples the tilt is
-zero (pure pre-registered prior). Updates use only validated, finite observations
-from completed horizons, tagged with the PREDICTION-TIME regime supplied by the
-caller. Never learns from self-confidence, unverified fills, or future info.
+CHRONOLOGICAL PROVENANCE (schema v2):
+  - save(path, as_of=dt) records the simulation-end timestamp in the state.
+  - load(path, as_of=dt) rejects state whose last_update_as_of is strictly
+    newer than the simulation start, preventing future-learned state from
+    contaminating earlier simulations.
+  - When as_of is not provided, the previous (no-check) behavior applies.
 
 Outputs family selection weights only. Cannot grant model allocation authority
 (contribution trackers still gate) and cannot modify the Risk Kernel/hard limits.
-State persists/restores deterministically; corrupt state is rejected.
 """
 from __future__ import annotations
 
@@ -23,10 +22,12 @@ import json
 import math
 import os
 from dataclasses import dataclass, field
+from datetime import datetime
+from typing import Optional
 
 REGIMES = ("calm", "elevated", "risk_off", "crisis", "unknown")
 FAMILIES = ("momentum", "reversal", "carry")
-SCHEMA_VERSION = 1
+SCHEMA_VERSION = 2
 
 PRIOR = {
     "calm":     {"momentum": 0.50, "reversal": 0.20, "carry": 0.30},
@@ -35,6 +36,18 @@ PRIOR = {
     "crisis":   {"momentum": 0.10, "reversal": 0.10, "carry": 0.80},
     "unknown":  {"momentum": 1 / 3, "reversal": 1 / 3, "carry": 1 / 3},
 }
+
+def _dt_to_iso(dt: Optional[datetime]) -> Optional[str]:
+    if dt is None:
+        return None
+    if not isinstance(dt, datetime):
+        raise TypeError("as_of must be a datetime")
+    return dt.isoformat()
+
+def _iso_to_dt(s: Optional[str]) -> Optional[datetime]:
+    if s is None:
+        return None
+    return datetime.fromisoformat(s)
 
 @dataclass
 class AdaptiveFamilyWeights:
@@ -47,6 +60,7 @@ class AdaptiveFamilyWeights:
     _mean: dict = field(default_factory=dict)
     _var: dict = field(default_factory=dict)
     _n: dict = field(default_factory=dict)
+    last_update_as_of: Optional[str] = None
 
     def __post_init__(self):
         if not (0.0 < self.ema_lambda <= 1.0):
@@ -64,8 +78,7 @@ class AdaptiveFamilyWeights:
                 self._n.setdefault((r, f), 0)
 
     def parameter_count(self) -> int:
-        """Continuous adaptive statistics (mean + var per regime/family) = 30."""
-        return len(self._mean) + len(self._var)
+        return len(self._mean) + len(self._var)  # 30
 
     def counter_count(self) -> int:
         return len(self._n)  # 15
@@ -116,19 +129,21 @@ class AdaptiveFamilyWeights:
             "state_scalar_count": self.state_scalar_count(),
             "regimes": list(REGIMES),
             "families": list(FAMILIES),
+            "last_update_as_of": self.last_update_as_of,
             "state": {f"{r}:{f}": {"mean": self._mean[(r, f)], "var": self._var[(r, f)], "n": self._n[(r, f)]}
                       for r in REGIMES for f in FAMILIES},
             "grants_authority": False,
             "modifies_risk_kernel": False,
         }
 
-    def save(self, path: str) -> None:
+    def save(self, path: str, as_of: Optional[datetime] = None) -> None:
         payload = {
             "schema_version": SCHEMA_VERSION,
             "hyper": {"ema_lambda": self.ema_lambda, "shrink_k": self.shrink_k, "beta": self.beta,
                       "tilt_cap": self.tilt_cap, "min_samples": self.min_samples, "var_floor": self.var_floor},
             "state": {f"{r}|{f}": [self._mean[(r, f)], self._var[(r, f)], self._n[(r, f)]]
                       for r in REGIMES for f in FAMILIES},
+            "last_update_as_of": _dt_to_iso(as_of) if as_of is not None else self.last_update_as_of,
         }
         d = os.path.dirname(path) or "."
         os.makedirs(d, exist_ok=True)
@@ -136,14 +151,16 @@ class AdaptiveFamilyWeights:
         with open(tmp, "w") as fh:
             json.dump(payload, fh, sort_keys=True)
         os.replace(tmp, path)
+        self.last_update_as_of = payload["last_update_as_of"]
 
     @classmethod
-    def load(cls, path: str) -> "AdaptiveFamilyWeights":
+    def load(cls, path: str, as_of: Optional[datetime] = None) -> "AdaptiveFamilyWeights":
         if not os.path.exists(path):
             return cls()
         with open(path) as fh:
             payload = json.load(fh)
-        if payload.get("schema_version") != SCHEMA_VERSION:
+        schema = payload.get("schema_version")
+        if schema not in (1, 2):
             raise ValueError("ADAPTIVE_SCHEMA_UNKNOWN")
         hyper = payload.get("hyper", {})
         obj = cls(**hyper) if hyper else cls()
@@ -161,4 +178,11 @@ class AdaptiveFamilyWeights:
                 obj._mean[(r, f)] = float(mean)
                 obj._var[(r, f)] = float(var)
                 obj._n[(r, f)] = int(n)
+        obj.last_update_as_of = payload.get("last_update_as_of")
+        # Chronological protection: reject future-dated state when caller
+        # supplies the simulation start time.
+        if as_of is not None and obj.last_update_as_of is not None:
+            saved_dt = _iso_to_dt(obj.last_update_as_of)
+            if saved_dt is not None and saved_dt > as_of:
+                raise ValueError("ADAPTIVE_STATE_FUTURE_DATED")
         return obj

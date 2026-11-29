@@ -1,28 +1,32 @@
 """Compact, bounded, reproducible adaptive family-weight meta system.
 
-Learned parameters: for each (regime, family) an EMA mean of validated
-after-cost advantage, an EMA variance (uncertainty), and an observation count.
-5 regimes x 3 families x 3 scalars = 45 learned parameters. Fixed
-hyperparameters (shrinkage k, tilt cap, beta, EMA lambda, min samples) are not
-learned and are not counted.
+Learned continuous statistics: per (regime, family) an EMA mean of validated
+after-cost marginal advantage and an EMA variance (uncertainty).
+5 regimes x 3 families x 2 = 30 continuous adaptive statistics, plus 15 integer
+observation counters = 45 stored scalars. These are interpretable statistical
+states, NOT neural-network weights. parameter_count() reports the 30 continuous
+statistics; counter_count()/state_scalar_count() report the rest explicitly.
 
-Weight rule: softmax over families of [log(prior) + clip(beta * conf, -cap, cap)]
-where conf = shrink(mean, var, n) is a confidence-aware, sample-shrunk estimate.
-Below min samples the tilt is zero (pure pre-registered prior). Updates use
-only validated, finite observations from completed horizons; the system never
-learns from self-confidence, unverified fills, or future information.
+Weight rule: softmax over families of [log(prior) + clip(beta*conf, -cap, cap)]
+where conf = (n/(n+k)) * mean / sqrt(var+floor). Below min_samples the tilt is
+zero (pure pre-registered prior). Updates use only validated, finite observations
+from completed horizons, tagged with the PREDICTION-TIME regime supplied by the
+caller. Never learns from self-confidence, unverified fills, or future info.
 
-This module outputs family selection weights only. It cannot grant model
-allocation authority (contribution trackers still gate) and cannot modify the
-Risk Kernel or any hard limit.
+Outputs family selection weights only. Cannot grant model allocation authority
+(contribution trackers still gate) and cannot modify the Risk Kernel/hard limits.
+State persists/restores deterministically; corrupt state is rejected.
 """
 from __future__ import annotations
 
+import json
 import math
+import os
 from dataclasses import dataclass, field
 
 REGIMES = ("calm", "elevated", "risk_off", "crisis", "unknown")
 FAMILIES = ("momentum", "reversal", "carry")
+SCHEMA_VERSION = 1
 
 PRIOR = {
     "calm":     {"momentum": 0.50, "reversal": 0.20, "carry": 0.30},
@@ -49,16 +53,25 @@ class AdaptiveFamilyWeights:
             raise ValueError("ema_lambda must be in (0, 1]")
         if self.shrink_k <= 0 or self.beta < 0 or self.tilt_cap < 0:
             raise ValueError("invalid hyperparameters")
-        if self.min_samples < 1:
-            raise ValueError("min_samples must be >= 1")
+        if isinstance(self.min_samples, bool) or not isinstance(self.min_samples, int) or self.min_samples < 1:
+            raise ValueError("min_samples must be an integer >= 1")
+        if self.var_floor <= 0:
+            raise ValueError("var_floor must be > 0")
         for r in REGIMES:
             for f in FAMILIES:
-                self._mean[(r, f)] = 0.0
-                self._var[(r, f)] = 1.0
-                self._n[(r, f)] = 0
+                self._mean.setdefault((r, f), 0.0)
+                self._var.setdefault((r, f), 1.0)
+                self._n.setdefault((r, f), 0)
 
     def parameter_count(self) -> int:
-        return len(self._mean) + len(self._var) + len(self._n)  # 45
+        """Continuous adaptive statistics (mean + var per regime/family) = 30."""
+        return len(self._mean) + len(self._var)
+
+    def counter_count(self) -> int:
+        return len(self._n)  # 15
+
+    def state_scalar_count(self) -> int:
+        return self.parameter_count() + self.counter_count()  # 45
 
     def update_from_observation(self, regime: str, family: str, value: float) -> bool:
         if regime not in REGIMES or family not in FAMILIES:
@@ -97,14 +110,55 @@ class AdaptiveFamilyWeights:
 
     def snapshot(self) -> dict:
         return {
-            "parameter_count": self.parameter_count(),
+            "schema_version": SCHEMA_VERSION,
+            "continuous_parameter_count": self.parameter_count(),
+            "counter_count": self.counter_count(),
+            "state_scalar_count": self.state_scalar_count(),
             "regimes": list(REGIMES),
             "families": list(FAMILIES),
-            "state": {
-                f"{r}:{f}": {"mean": self._mean[(r, f)], "var": self._var[(r, f)],
-                             "n": self._n[(r, f)]}
-                for r in REGIMES for f in FAMILIES
-            },
+            "state": {f"{r}:{f}": {"mean": self._mean[(r, f)], "var": self._var[(r, f)], "n": self._n[(r, f)]}
+                      for r in REGIMES for f in FAMILIES},
             "grants_authority": False,
             "modifies_risk_kernel": False,
         }
+
+    def save(self, path: str) -> None:
+        payload = {
+            "schema_version": SCHEMA_VERSION,
+            "hyper": {"ema_lambda": self.ema_lambda, "shrink_k": self.shrink_k, "beta": self.beta,
+                      "tilt_cap": self.tilt_cap, "min_samples": self.min_samples, "var_floor": self.var_floor},
+            "state": {f"{r}|{f}": [self._mean[(r, f)], self._var[(r, f)], self._n[(r, f)]]
+                      for r in REGIMES for f in FAMILIES},
+        }
+        d = os.path.dirname(path) or "."
+        os.makedirs(d, exist_ok=True)
+        tmp = path + ".tmp"
+        with open(tmp, "w") as fh:
+            json.dump(payload, fh, sort_keys=True)
+        os.replace(tmp, path)
+
+    @classmethod
+    def load(cls, path: str) -> "AdaptiveFamilyWeights":
+        if not os.path.exists(path):
+            return cls()
+        with open(path) as fh:
+            payload = json.load(fh)
+        if payload.get("schema_version") != SCHEMA_VERSION:
+            raise ValueError("ADAPTIVE_SCHEMA_UNKNOWN")
+        hyper = payload.get("hyper", {})
+        obj = cls(**hyper) if hyper else cls()
+        state = payload.get("state", {})
+        for r in REGIMES:
+            for f in FAMILIES:
+                entry = state.get(f"{r}|{f}")
+                if entry is None or len(entry) != 3:
+                    raise ValueError("ADAPTIVE_STATE_INCOMPLETE")
+                mean, var, n = entry
+                if (isinstance(mean, bool) or not isinstance(mean, (int, float)) or not math.isfinite(mean)
+                        or isinstance(var, bool) or not isinstance(var, (int, float)) or not math.isfinite(var) or var <= 0
+                        or isinstance(n, bool) or not isinstance(n, int) or n < 0):
+                    raise ValueError("ADAPTIVE_STATE_INVALID")
+                obj._mean[(r, f)] = float(mean)
+                obj._var[(r, f)] = float(var)
+                obj._n[(r, f)] = int(n)
+        return obj

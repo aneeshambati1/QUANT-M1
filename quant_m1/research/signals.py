@@ -1,38 +1,28 @@
-"""Price-based signal families: momentum and reversal (rank, no lookahead).
+"""Price-based signal families with an EXPLICIT decision cutoff.
 
-RESEARCH ONLY. Non-PIT panel; no confirmatory alpha claim.
+as_of is the last session index whose close is available at decision time.
+Default as_of=None preserves the legacy convention (as_of=i, i.e. the signal
+is known after close[i]). For a decision made BEFORE close[i] and executed at
+close[i], callers MUST pass as_of=i-1. Execution must occur at a session
+strictly after as_of. RESEARCH ONLY; non-PIT panel; no alpha claim.
 """
 from __future__ import annotations
 import numpy as np
 import pandas as pd
 
-
-def rank_signal(close: pd.DataFrame, i: int, lookback: int, contrarian: bool) -> np.ndarray:
-    """Cross-sectional rank signal using returns over [i-lookback, i].
-    
-    Uses absolute rank instead of pct_rank to handle small universes robustly.
-    Long the top-k winners (momentum) or top-k losers (reversal), where k = max(1, n//5).
-    """
-    n = len(close.columns)
-    if i < lookback + 1:
+def rank_signal(close, i, lookback, contrarian, *, as_of=None):
+    n=len(close.columns)
+    a=i if as_of is None else as_of
+    if a < lookback+1:
         return np.zeros(n)
-    ret = close.iloc[i] / close.iloc[i - lookback] - 1.0
-    ranks = ret.rank()  # absolute rank, not pct
-    k = max(1, n // 5)  # top-k by absolute rank
-    
+    ret=close.iloc[a]/close.iloc[a-lookback]-1.0
+    ranks=ret.rank(); k=max(1,n//5)
     if contrarian:
-        # Reversal: long the losers (bottom-k ranks), short the winners (top-k ranks)
-        return np.where(ranks <= k, 0.001, np.where(ranks > n - k, -0.001, 0.0))
-    else:
-        # Momentum: long the winners (top-k ranks), short the losers (bottom-k ranks)
-        return np.where(ranks > n - k, 0.001, np.where(ranks <= k, -0.001, 0.0))
+        return np.where(ranks<=k,0.001,np.where(ranks>n-k,-0.001,0.0))
+    return np.where(ranks>n-k,0.001,np.where(ranks<=k,-0.001,0.0))
 
+def momentum_signal(close,i,lookback=21,*,as_of=None):
+    return rank_signal(close,i,lookback,False,as_of=as_of)
 
-def momentum_signal(close: pd.DataFrame, i: int, lookback: int = 21) -> np.ndarray:
-    """21-day momentum: long recent winners, short recent losers."""
-    return rank_signal(close, i, lookback, contrarian=False)
-
-
-def reversal_signal(close: pd.DataFrame, i: int, lookback: int = 5) -> np.ndarray:
-    """5-day reversal: long recent losers, short recent winners."""
-    return rank_signal(close, i, lookback, contrarian=True)
+def reversal_signal(close,i,lookback=5,*,as_of=None):
+    return rank_signal(close,i,lookback,True,as_of=as_of)

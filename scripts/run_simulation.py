@@ -1,16 +1,18 @@
 #!/usr/bin/env python3
 """Exploratory paper simulation. No alpha claim; Phase 2 SE remains disabled.
 
-Integration (Mission 02):
+Integration (Mission 03):
+  - Survivor timestamps normalized to UTC at ingestion; strict survivor_ts < t.
   - Regime/survivor selector weights flow into run_cycle via
     forecast["selector_weights"] and tilt the model blend BEFORE allocation.
-  - Attribution uses the existing leave-one-out run_paper_session driver
-    (after-cost, horizon-isolated, no double counting). Probation models
-    correctly receive no observations; the authority deadlock is by design.
+    Signals are passed UNSCALED; contribution authority still gates in cycle.
+  - Attribution uses the existing leave-one-out run_paper_session driver.
+  - Optional bounded probation evaluation (evaluate_probation=True) records a
+    virtual prediction before the outcome and scores it only after the horizon
+    completes, after costs. Default OFF preserves fail-closed cold start.
+  - Optional adaptive family tilt (adaptive_meta=True) uses a compact,
+    bounded, reproducible meta-weight system. Default OFF.
   - Signals use information ending at i-1 (no look-ahead).
-  - Survivor factor data, when supplied, is filtered to rows strictly before
-    each simulation date. The 212-predictor battery itself is an external
-    artifact; this runner only consumes a pre-computed factor-return CSV.
 """
 from __future__ import annotations
 
@@ -36,6 +38,8 @@ from quant_m1.meta.selector import select_weights_with_survivors, renormalize_av
 from quant_m1.integration.selector_executor import apply_selector_weights
 from quant_m1.research.signals import momentum_signal, reversal_signal
 from quant_m1.research.survivor_factors import factor_integration_report
+from quant_m1.meta.probation import ProbationEvaluator
+from quant_m1.meta.adaptive import AdaptiveFamilyWeights
 
 MODEL_ID = "mom_21d_h1"
 REV_ID = "rev_5d_h1"
@@ -48,6 +52,8 @@ def load_panel(path: str) -> pd.DataFrame:
     close = close[sorted(close.columns.tolist())]
     if close.index.tzinfo is None:
         close.index = close.index.tz_localize("UTC")
+    else:
+        close.index = close.index.tz_convert("UTC")
     if close.index.has_duplicates:
         raise ValueError("panel contains duplicate timestamps")
     if not close.index.is_monotonic_increasing:
@@ -55,10 +61,12 @@ def load_panel(path: str) -> pd.DataFrame:
     return close
 
 def _load_survivors_safe(path: str | None) -> pd.DataFrame | None:
-    """Load a pre-computed survivor factor-return CSV, or None.
+    """Load a pre-computed survivor factor-return CSV, normalized to UTC.
 
-    Fail-safe: a missing/unreadable/empty file returns None so the selector
-    falls back to pre-registered regime weights. This never fabricates data.
+    Fail-safe: missing/unreadable/empty/duplicate-timestamp input returns None
+    so the selector falls back to pre-registered regime weights. Never
+    fabricates data. Timezone-naive input is localized to UTC; aware input is
+    converted to UTC. Chronological order is preserved.
     """
     if path is None:
         return None
@@ -66,9 +74,21 @@ def _load_survivors_safe(path: str | None) -> pd.DataFrame | None:
         df = pd.read_csv(path, index_col=0, parse_dates=True)
         if df.empty:
             return None
+        idx = pd.DatetimeIndex(df.index)
+        if idx.tzinfo is None:
+            idx = idx.tz_localize("UTC")
+        else:
+            idx = idx.tz_convert("UTC")
+        if idx.has_duplicates:
+            return None
+        df.index = idx
         return df.sort_index()
     except Exception:
         return None
+
+def _survivors_before(survivors: pd.DataFrame, date: pd.Timestamp) -> pd.DataFrame:
+    """Strict point-in-time filter: only rows with timestamp < date (UTC)."""
+    return survivors[survivors.index < date]
 
 def _nav_cents(ledger, prices: dict) -> int:
     state = ledger.state
@@ -108,6 +128,9 @@ def run_simulation(
     workdir: str | None = None,
     survivor_path: str | None = None,
     blend_alpha: float = 0.5,
+    evaluate_probation: bool = False,
+    adaptive_meta: bool = False,
+    adaptive_blend: float = 0.5,
 ) -> dict:
     if isinstance(cash, bool) or not isinstance(cash, int) or cash <= 0:
         raise ValueError("cash must be positive integer cents")
@@ -117,13 +140,10 @@ def run_simulation(
         raise ValueError("band_frac must be in [0, 1]")
     if cost_bps < 0 or min_trade_bps < 0:
         raise ValueError("basis-point parameters must be nonnegative")
-    if (
-        isinstance(blend_alpha, bool)
-        or not isinstance(blend_alpha, (int, float))
-        or not math.isfinite(blend_alpha)
-        or not 0.0 <= blend_alpha <= 1.0
-    ):
-        raise ValueError("blend_alpha must be finite and in [0, 1]")
+    for name, val in (("blend_alpha", blend_alpha), ("adaptive_blend", adaptive_blend)):
+        if (isinstance(val, bool) or not isinstance(val, (int, float))
+                or not math.isfinite(val) or not 0.0 <= val <= 1.0):
+            raise ValueError(f"{name} must be finite and in [0, 1]")
 
     symbols = sorted(panel.columns.tolist())
     if not symbols:
@@ -142,10 +162,7 @@ def run_simulation(
     workdir = workdir or tempfile.mkdtemp(prefix="quant_sim_")
     os.makedirs(workdir, exist_ok=True)
     sx = build(
-        workdir,
-        cash=cash,
-        positions={},
-        marks=first_prices,
+        workdir, cash=cash, positions={}, marks=first_prices,
         instruments=etf_instruments(symbols),
     )
     cfg, ledger = sx["cfg"], sx["ledger"]
@@ -153,12 +170,10 @@ def run_simulation(
         raise ValueError("starting NAV differs from requested cash")
 
     trackers = {
-        MODEL_ID: ContributionTracker(
-            half_life_obs=60.0, kappa=1.0, probation_obs=30, horizon_days=1,
-        ),
-        REV_ID: ContributionTracker(
-            half_life_obs=60.0, kappa=1.0, probation_obs=30, horizon_days=1,
-        ),
+        MODEL_ID: ContributionTracker(half_life_obs=60.0, kappa=1.0,
+                                      probation_obs=30, horizon_days=1),
+        REV_ID: ContributionTracker(half_life_obs=60.0, kappa=1.0,
+                                    probation_obs=30, horizon_days=1),
     }
 
     survivors = _load_survivors_safe(survivor_path)
@@ -167,12 +182,16 @@ def run_simulation(
     signal_families = {"momentum": [MODEL_ID], "reversal": [REV_ID]}
     availability = {"momentum": True, "reversal": True, "carry": False}
 
+    evaluator = ProbationEvaluator() if evaluate_probation else None
+    adaptive = AdaptiveFamilyWeights() if adaptive_meta else None
+
     rows = []
     skipped = 0
     cumulative_cost = 0
     cumulative_notional = 0
     authority_blocks = 0
     intents_total = 0
+    session = 0
 
     for i in range(start_idx, len(panel)):
         date = panel.index[i]
@@ -181,8 +200,8 @@ def run_simulation(
             skipped += 1
             continue
         prices = {s: int(round(row[s] * 100)) for s in symbols}
+        session += 1
 
-        # Both estimates use information ending at i-1.
         returns = panel.iloc[i - cov_window:i].pct_change(fill_method=None).dropna().values
         covariance, shrinkage = ledoit_wolf_constant_correlation(returns)
         correlation = np.corrcoef(returns, rowvar=False)
@@ -194,36 +213,42 @@ def run_simulation(
 
         drawdown = prospective_drawdown_bps(ledger, prices)
         market_state = MarketState(
-            as_of=date.isoformat(),
-            avg_corr=avg_corr,
-            vol_ann=vol_ann,
-            liquidity_score=1.0,
-            data_age_secs=0,
-            model_disagreement=0.0,
-            n_assets=n_assets,
-            drawdown_bps=drawdown,
+            as_of=date.isoformat(), avg_corr=avg_corr, vol_ann=vol_ann,
+            liquidity_score=1.0, data_age_secs=0, model_disagreement=0.0,
+            n_assets=n_assets, drawdown_bps=drawdown,
             drawdown_trigger_bps=cfg.mandate.drawdown_trigger_bps,
         )
 
-        # Signals end at i-1 (no look-ahead relative to execution at day i marks).
+        # Signals end at i-1 (no look-ahead relative to execution at day i).
         mom_sig = momentum_signal(panel, i - 1, 21)
         rev_sig = reversal_signal(panel, i - 1, 5)
+        model_signals = {MODEL_ID: mom_sig, REV_ID: rev_sig}
 
-        # Survivor report uses ONLY rows strictly before the simulation date.
+        # Strict point-in-time survivor report (UTC, timestamp < date).
         survivor_active = False
         report = None
         if survivor_wiring:
-            hist = survivors[survivors.index < date]
+            hist = _survivors_before(survivors, date)
             survivor_active = bool(len(hist) > 0)
             if survivor_active:
                 report = factor_integration_report(hist, regime=market_state.regime.value)
 
         family_weights = select_weights_with_survivors(market_state, report, blend_alpha)
+        if adaptive is not None:
+            aw = adaptive.family_weights(market_state.regime.value)
+            family_weights = {
+                f: (1.0 - adaptive_blend) * family_weights.get(f, 0.0)
+                + adaptive_blend * aw.get(f, 0.0)
+                for f in family_weights
+            }
+            tot = sum(family_weights.values())
+            if tot > 0:
+                family_weights = {f: v / tot for f, v in family_weights.items()}
         eff_family = renormalize_available(family_weights, availability)
         selector_weights = apply_selector_weights(eff_family, signal_families)
 
         forecast = {
-            "model_signals": {MODEL_ID: mom_sig, REV_ID: rev_sig},
+            "model_signals": model_signals,
             "selector_weights": selector_weights,
             "cov": covariance,
             "risk_aversion": risk_aversion,
@@ -232,21 +257,37 @@ def run_simulation(
             "band_frac": band_frac,
         }
 
-        # Existing leave-one-out attribution driver (after-cost, horizon-isolated).
-        session = run_paper_session(
-            sx,
-            market_state,
-            trackers,
-            forecast,
+        # Bounded probation evaluation: score prior predictions NOW (outcome
+        # known), then record new virtual predictions for probation models.
+        if evaluator is not None:
+            completed = evaluator.evaluate(session, prices)
+            for name, obs in completed.items():
+                if name in trackers:
+                    trackers[name].update(obs, horizon_days=1)
+            for name, t in trackers.items():
+                if not t.eligible and t.horizon_days == 1:
+                    evaluator.record(
+                        model_id=name, session=session, horizon_days=1,
+                        signal=model_signals[name], cov=covariance,
+                        marks=prices, cost_bps=cost_bps,
+                        risk_aversion=risk_aversion,
+                    )
+
+        session_rep = run_paper_session(
+            sx, market_state, trackers, forecast,
             new_trade_date=ledger.state.trade_date + 1,
             new_mark_wall=int(date.timestamp()) + 1,
-            new_marks=prices,
-            allocator=cost_aware_allocator,
-            min_trade_bps=min_trade_bps,
-            cost_bps=cost_bps,
-            attribute=True,
+            new_marks=prices, allocator=cost_aware_allocator,
+            min_trade_bps=min_trade_bps, cost_bps=cost_bps, attribute=True,
         )
-        report_step = session.step
+        report_step = session_rep.step
+
+        # Adaptive meta learns only from validated, completed probation
+        # observations (never from self-confidence or unverified fills).
+        if adaptive is not None and evaluator is not None:
+            for name, obs in evaluator.last_completed.items():
+                fam = "momentum" if name == MODEL_ID else "reversal"
+                adaptive.update_from_observation(market_state.regime.value, fam, obs)
 
         nav = ledger.state.nav()
         cash_value = ledger.state.cash_settled + ledger.state.receivable_total()
@@ -304,8 +345,6 @@ def run_simulation(
         "equal_weight_gross": float(buy_hold.mean()),
         "equal_weight_net": float(buy_hold.mean()) - entry_cost,
     }
-
-    # Backward-compatible names required by the runner integration contract.
     if "SPY" in symbols:
         spy_gross = float(buy_hold["SPY"])
         baselines["spy_buy_hold_gross"] = spy_gross
@@ -344,6 +383,9 @@ def run_simulation(
         "allocator": "cost_aware_allocator",
         "survivor_wiring": survivor_wiring,
         "blend_alpha": float(blend_alpha),
+        "evaluate_probation": bool(evaluate_probation),
+        "adaptive_meta": bool(adaptive_meta),
+        "adaptive_params": adaptive.parameter_count() if adaptive is not None else 0,
     }
     daily.to_csv(os.path.join(workdir, "daily.csv"))
     return {"daily": daily, "summary": summary, "system": sx}
@@ -415,25 +457,21 @@ def main() -> None:
     parser.add_argument("--band-frac", type=float, default=0.25)
     parser.add_argument("--survivor-path", default=None)
     parser.add_argument("--blend-alpha", type=float, default=0.5)
+    parser.add_argument("--evaluate-probation", action="store_true")
+    parser.add_argument("--adaptive-meta", action="store_true")
+    parser.add_argument("--adaptive-blend", type=float, default=0.5)
     args = parser.parse_args()
 
     panel = load_panel(args.panel)
     result = run_simulation(
-        panel,
-        days=args.days,
-        cash=args.cash,
-        cov_window=args.cov_window,
-        cost_bps=args.cost_bps,
-        min_trade_bps=args.min_trade_bps,
-        band_frac=args.band_frac,
-        survivor_path=args.survivor_path,
-        blend_alpha=args.blend_alpha,
+        panel, days=args.days, cash=args.cash, cov_window=args.cov_window,
+        cost_bps=args.cost_bps, min_trade_bps=args.min_trade_bps,
+        band_frac=args.band_frac, survivor_path=args.survivor_path,
+        blend_alpha=args.blend_alpha, evaluate_probation=args.evaluate_probation,
+        adaptive_meta=args.adaptive_meta, adaptive_blend=args.adaptive_blend,
     )
     print(format_report(result))
-    print(
-        f"Daily ledger: "
-        f"{os.path.join(result['summary']['workdir'], 'daily.csv')}"
-    )
+    print(f"Daily ledger: {os.path.join(result['summary']['workdir'], 'daily.csv')}")
 
 if __name__ == "__main__":
     main()

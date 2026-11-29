@@ -1,10 +1,5 @@
 #!/usr/bin/env python3
-"""Exploratory paper simulation with survivor factor integration.
-
-No alpha claim; Phase 2 SE remains disabled. All positions are paper-only
-with Risk Kernel veto. Survivor factors influence regime-dependent signal
-selection but do not bypass authority thresholds.
-"""
+"""Exploratory paper simulation. No alpha claim; Phase 2 SE remains disabled."""
 from __future__ import annotations
 
 import argparse
@@ -25,16 +20,13 @@ from quant_m1.meta.contribution import ContributionTracker
 from quant_m1.allocate.cost_aware import cost_aware_allocator
 from quant_m1.orchestrator.paper_loop import run_paper_step
 from quant_m1.portfolio.covariance import ledoit_wolf_constant_correlation
-from quant_m1.research.survivor_factors import (
-    load_survivor_factors,
-    factor_integration_report,
-)
-from quant_m1.meta.selector import select_weights_with_survivors
+from quant_m1.meta.selector import select_weights, renormalize_available
+from quant_m1.integration.selector_executor import apply_selector_weights
+from quant_m1.research.signals import momentum_signal, reversal_signal
 
-MODEL_ID = "mom_21d_h1"
+MODEL_IDS = ["momentum_21", "reversal_5"]
 AUTHORITY_NOTE = "No model has earned positive authority"
 TRADING_DAYS = 252
-
 
 def load_panel(path: str) -> pd.DataFrame:
     close = pd.read_csv(path, index_col=0, parse_dates=True)
@@ -47,7 +39,6 @@ def load_panel(path: str) -> pd.DataFrame:
         close = close.sort_index()
     return close
 
-
 def _nav_cents(ledger, prices: dict) -> int:
     state = ledger.state
     return (
@@ -55,12 +46,10 @@ def _nav_cents(ledger, prices: dict) -> int:
         + sum(q * prices[s] for s, q in state.positions.items() if q)
     )
 
-
 def prospective_drawdown_bps(ledger, prices: dict) -> int:
     nav = _nav_cents(ledger, prices)
     peak = max(ledger.state.peak_nav, nav)
     return 0 if peak <= 0 else (peak - nav) * 10_000 // peak
-
 
 def current_weights(ledger, prices: dict, symbols: list) -> np.ndarray:
     nav = _nav_cents(ledger, prices)
@@ -75,25 +64,6 @@ def current_weights(ledger, prices: dict, symbols: list) -> np.ndarray:
         weights /= weights.sum()
     return weights
 
-
-def _load_survivors_safe(path: str | None):
-    """Load survivor factors if available; return None otherwise.
-
-    Normalizes timezone to UTC so comparisons with panel dates never fail.
-    """
-    if path is None:
-        return None
-    try:
-        sf = load_survivor_factors(path)
-        if sf.index.tzinfo is None:
-            sf.index = sf.index.tz_localize("UTC")
-        else:
-            sf.index = sf.index.tz_convert("UTC")
-        return sf
-    except Exception:
-        return None
-
-
 def run_simulation(
     panel: pd.DataFrame,
     *,
@@ -105,8 +75,6 @@ def run_simulation(
     band_frac: float = 0.25,
     risk_aversion: float = 2.0,
     workdir: str | None = None,
-    survivor_path: str | None = "evidence/survivor_factors.csv",
-    blend_alpha: float = 0.5,
 ) -> dict:
     if isinstance(cash, bool) or not isinstance(cash, int) or cash <= 0:
         raise ValueError("cash must be positive integer cents")
@@ -145,17 +113,19 @@ def run_simulation(
         raise ValueError("starting NAV differs from requested cash")
 
     trackers = {
-        MODEL_ID: ContributionTracker(
+        "momentum_21": ContributionTracker(
             half_life_obs=60.0,
             kappa=1.0,
             probation_obs=30,
             horizon_days=1,
-        )
+        ),
+        "reversal_5": ContributionTracker(
+            half_life_obs=60.0,
+            kappa=1.0,
+            probation_obs=30,
+            horizon_days=1,
+        ),
     }
-
-    # Load survivor factors once (monthly data, tz-normalized to UTC)
-    survivors = _load_survivors_safe(survivor_path)
-    survivor_active = survivors is not None and len(survivors) > 0
 
     rows = []
     skipped = 0
@@ -172,7 +142,6 @@ def run_simulation(
             continue
         prices = {s: int(round(row[s] * 100)) for s in symbols}
 
-        # Both estimates use information ending at i-1.
         returns = panel.iloc[i - cov_window:i].pct_change(fill_method=None).dropna().values
         covariance, shrinkage = ledoit_wolf_constant_correlation(returns)
         correlation = np.corrcoef(returns, rowvar=False)
@@ -186,16 +155,17 @@ def run_simulation(
             returns.mean(axis=1).std(ddof=1) * math.sqrt(TRADING_DAYS)
         )
 
-        # Frozen, uncalibrated momentum placeholder; not a validated forecast.
-        momentum = panel.iloc[i - 21:i].pct_change(fill_method=None).mean()
-        ranks = momentum.rank(pct=True).values
-        expected_return = np.where(
-            ranks > 0.8, 0.001,
-            np.where(ranks < 0.2, -0.001, 0.0),
-        )
-
-        drawdown = prospective_drawdown_bps(ledger, prices)
-        market_state = MarketState(
+        # Calculate signals
+        mom_sig = momentum_signal(panel, i, 21)
+        rev_sig = reversal_signal(panel, i, 5)
+        
+        model_signals = {
+            "momentum_21": mom_sig,
+            "reversal_5": rev_sig,
+        }
+        
+        # Regime-aware selector weights
+        sel_weights = select_weights(MarketState(
             as_of=date.isoformat(),
             avg_corr=avg_corr,
             vol_ann=vol_ann,
@@ -203,41 +173,53 @@ def run_simulation(
             data_age_secs=0,
             model_disagreement=0.0,
             n_assets=n_assets,
-            drawdown_bps=drawdown,
+            drawdown_bps=prospective_drawdown_bps(ledger, prices),
             drawdown_trigger_bps=cfg.mandate.drawdown_trigger_bps,
-        )
-
-        # Survivor-aware regime weighting (falls back to pre-reg if no data).
-        # Only uses survivor rows strictly BEFORE this simulation date.
-        survivor_rep = None
-        sel_weights = None
-        if survivor_active:
-            avail = survivors[survivors.index < date]
-            if len(avail) >= 12:
-                survivor_rep = factor_integration_report(
-                    avail, regime=market_state.regime.value
-                )
-                sel_weights = select_weights_with_survivors(
-                    market_state, survivor_rep, blend_alpha=blend_alpha
-                )
-
-        # Use blended selector weights if available, else default
-        if sel_weights is None:
-            sel_weights = {"mom_21d_h1": 1.0}
-
+        ))
+        avail = {"momentum": True, "reversal": True, "carry": False}
+        eff_weights = renormalize_available(sel_weights, avail)
+        
+        signal_families = {
+            "momentum": ["momentum_21"],
+            "reversal": ["reversal_5"],
+        }
+        
+        signal_weights = apply_selector_weights(eff_weights, signal_families)
+        
+        # Normalize signal weights for meta_weights compatibility
+        total_sw = sum(signal_weights.values())
+        if total_sw > 0:
+            signal_weights = {k: v / total_sw for k, v in signal_weights.items()}
+        else:
+            signal_weights = {"momentum_21": 0.5, "reversal_5": 0.5}
+            
         forecast = {
-            "model_signals": {MODEL_ID: expected_return},
+            "model_signals": {
+                k: v * signal_weights.get(k, 0.0) for k, v in model_signals.items()
+            },
             "cov": covariance,
             "risk_aversion": risk_aversion,
             "horizon_days": 1,
             "current_weights": current_weights(ledger, prices, symbols),
             "band_frac": band_frac,
-            "selector_weights": sel_weights,
         }
+
+        def _attribution_fn(contribution: float) -> dict:
+            return {k: contribution * w for k, w in signal_weights.items() if w > 0}
 
         report = run_paper_step(
             sx,
-            market_state,
+            MarketState(
+                as_of=date.isoformat(),
+                avg_corr=avg_corr,
+                vol_ann=vol_ann,
+                liquidity_score=1.0,
+                data_age_secs=0,
+                model_disagreement=0.0,
+                n_assets=n_assets,
+                drawdown_bps=prospective_drawdown_bps(ledger, prices),
+                drawdown_trigger_bps=cfg.mandate.drawdown_trigger_bps,
+            ),
             trackers,
             forecast,
             new_trade_date=ledger.state.trade_date + 1,
@@ -246,6 +228,7 @@ def run_simulation(
             allocator=cost_aware_allocator,
             min_trade_bps=min_trade_bps,
             cost_bps=cost_bps,
+            attribution=_attribution_fn,
         )
 
         nav = ledger.state.nav()
@@ -270,7 +253,7 @@ def run_simulation(
             "nav_cents": nav,
             "cash_frac": cash_value / nav if nav else 1.0,
             "gross_frac": gross_value / nav if nav else 0.0,
-            "drawdown_bps": drawdown,
+            "drawdown_bps": prospective_drawdown_bps(ledger, prices),
             "drawdown_trigger_bps": cfg.mandate.drawdown_trigger_bps,
             "avg_corr": avg_corr,
             "vol_ann": vol_ann,
@@ -282,8 +265,6 @@ def run_simulation(
             "executed_notional_cents": day_notional,
             "blocked": report.blocked,
             "note": report.note,
-            "survivor_active": survivor_rep is not None,
-            "selector_weights": sel_weights,
         })
 
     daily = pd.DataFrame(rows).set_index("date")
@@ -339,16 +320,13 @@ def run_simulation(
         "registered_symbols": symbols,
         "mandate_version": cfg.mandate.version,
         "config_digest": cfg.mandate.digest(),
-        "model_id": MODEL_ID,
-        "tracker_snapshot": trackers[MODEL_ID].snapshot(),
+        "model_ids": MODEL_IDS,
+        "tracker_snapshots": {k: v.snapshot() for k, v in trackers.items()},
         "workdir": workdir,
         "allocator": "cost_aware_allocator",
-        "survivor_wiring": survivor_active,
-        "blend_alpha": blend_alpha,
     }
     daily.to_csv(os.path.join(workdir, "daily.csv"))
     return {"daily": daily, "summary": summary, "system": sx}
-
 
 def format_report(result: dict) -> str:
     s = result["summary"]
@@ -367,7 +345,6 @@ def format_report(result: dict) -> str:
         f"Intents: {s['intents_submitted_total']}",
         f"Authority-blocked days: {s['authority_blocks']}/{s['days']}",
         f"Allocator: {s['allocator']}",
-        f"Survivor wiring: {s.get('survivor_wiring', False)} (alpha={s.get('blend_alpha', 0):.2f})",
         "-" * 64,
         f"Cash baseline: {b['cash']:.2%}",
         f"{b['benchmark_symbol']} buy-and-hold gross/net: "
@@ -396,15 +373,13 @@ def format_report(result: dict) -> str:
         "-" * 64,
         "Limitations:",
         "- Back-adjusted, non-PIT panel; no confirmatory alpha claim.",
-        "- Momentum magnitudes/rank cuts are uncalibrated placeholders.",
+        "- Momentum/reversal magnitudes are uncalibrated placeholders.",
         "- Liquidity, ADV, beta, data age, and disagreement use assumptions.",
         "- Phase 2 SE path remains disabled pending null-suite pass and owner approval.",
         "- Cost-aware allocator engaged; friction reduction is mechanical, not alpha.",
-        "- Survivor factors are academic LS returns used as regime indicators only.",
         "=" * 64,
     ])
     return "\n".join(lines)
-
 
 def main() -> None:
     parser = argparse.ArgumentParser()
@@ -415,8 +390,6 @@ def main() -> None:
     parser.add_argument("--cost-bps", type=int, default=5)
     parser.add_argument("--min-trade-bps", type=int, default=5)
     parser.add_argument("--band-frac", type=float, default=0.25)
-    parser.add_argument("--survivor-path", default="evidence/survivor_factors.csv")
-    parser.add_argument("--blend-alpha", type=float, default=0.5)
     args = parser.parse_args()
 
     panel = load_panel(args.panel)
@@ -428,15 +401,12 @@ def main() -> None:
         cost_bps=args.cost_bps,
         min_trade_bps=args.min_trade_bps,
         band_frac=args.band_frac,
-        survivor_path=args.survivor_path,
-        blend_alpha=args.blend_alpha,
     )
     print(format_report(result))
     print(
         f"Daily ledger: "
         f"{os.path.join(result['summary']['workdir'], 'daily.csv')}"
     )
-
 
 if __name__ == "__main__":
     main()

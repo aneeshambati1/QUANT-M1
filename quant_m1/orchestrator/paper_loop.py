@@ -5,6 +5,8 @@ FIX (2026-11-27):
 - Removed strict forecast pre-validation that blocked valid empty forecasts
   and model_signals inputs. Delegation to run_cycle is now correct.
 - Preserves fail-closed behavior for divergence latches and invalid marks.
+- FIX (2026-11-29): Replaced synthetic venue.fill() calls with venue.poll_fills()
+  for real paper venues to prevent fabricated broker fills. MockVenue fallback retained.
 
 PHASE 2 FIX (_shadow_system):
 - The shadow is now built with the REAL universe (instruments, marks, allowlist,
@@ -157,21 +159,33 @@ def run_paper_step(
         rejected = report.intents_rejected
         reasons = list(report.rejection_reasons)
 
-        snap = venue.snapshot() or {}
-        venue_orders = snap.get("orders", {})
-        for o in list(ledger.state.working):
-            if o.terminal or o.remaining <= 0:
-                continue
-            vo = venue_orders.get(o.order_id)
-            if vo is None or vo["cum_qty"] >= o.qty:
-                continue
-            ev = venue.fill(o.order_id, o.remaining, price=o.price)
-            outcome = gw.process(ev)
-            if outcome in _ACCEPTED_FILL:
-                filled += 1
-            else:
-                note = f"fill processing outcome: {outcome}"
-                break
+        # FIX: Use poll_fills for real venues to prevent synthetic fills.
+        # Fallback to MockVenue synthetic fill for deterministic unit tests.
+        if hasattr(venue, "poll_fills"):
+            events = venue.poll_fills()
+            for ev in events:
+                outcome = gw.process(ev)
+                if outcome in _ACCEPTED_FILL:
+                    filled += 1
+                else:
+                    note = f"fill processing outcome: {outcome}"
+                    break
+        else:
+            snap = venue.snapshot() or {}
+            venue_orders = snap.get("orders", {})
+            for o in list(ledger.state.working):
+                if o.terminal or o.remaining <= 0:
+                    continue
+                vo = venue_orders.get(o.order_id)
+                if vo is None or vo["cum_qty"] >= o.qty:
+                    continue
+                ev = venue.fill(o.order_id, o.remaining, price=o.price)
+                outcome = gw.process(ev)
+                if outcome in _ACCEPTED_FILL:
+                    filled += 1
+                else:
+                    note = f"fill processing outcome: {outcome}"
+                    break
 
     model_after = ledger.state.nav()
     contribution = (model_after - baseline_after) / starting_nav

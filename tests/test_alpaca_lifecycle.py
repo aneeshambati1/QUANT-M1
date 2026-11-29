@@ -1,8 +1,14 @@
-"""Broker-paper lifecycle integration through run_paper_step (Finding E).
+"""Broker-paper lifecycle integration through run_paper_step (Finding A/E).
 
-Uses a real AlpacaPaperVenue with a fake broker API (no network). Proves:
+Uses a real AlpacaPaperVenue with a STATEFUL fake broker (no network).
+The fake broker's positions and account cash are derived from confirmed
+fills so snapshot() reconciliation is consistent. cost_bps=0 is used so the
+broker double and the adapter's internal cost model agree exactly.
+
+Proves:
   - submitted orders do NOT create ledger positions until the broker fills;
   - ledger positions update only from polled, verified broker events;
+  - partial fills apply incrementally and duplicate polls are idempotent;
   - an incomplete broker snapshot blocks fill application (fail-closed);
   - MockVenue still uses the deterministic synthetic path.
 """
@@ -10,7 +16,6 @@ from __future__ import annotations
 
 import sys
 import types
-from unittest.mock import MagicMock
 
 import numpy as np
 import pytest
@@ -32,7 +37,8 @@ class _OS:
 class _TIF:
     DAY = "day"
 
-sys.modules["alpaca.trading.client"].TradingClient = type("TC", (), {"__init__": lambda self, *a, **k: None})
+sys.modules["alpaca.trading.client"].TradingClient = type(
+    "TC", (), {"__init__": lambda self, *a, **k: None})
 sys.modules["alpaca.trading.requests"].LimitOrderRequest = _LOR
 sys.modules["alpaca.trading.enums"].OrderSide = _OS
 sys.modules["alpaca.trading.enums"].TimeInForce = _TIF
@@ -61,13 +67,19 @@ def _fc():
             "cov": np.eye(3) * 0.04, "horizon_days": 1, "risk_aversion": 4.0}
 
 class FakeBroker:
-    def __init__(self):
+    """Stateful paper broker double. Positions/cash derive from confirmed fills.
+
+    cost_bps=0 is used by the tests, so account cash = initial - filled notional.
+    """
+    def __init__(self, initial_cash_usd="20000.00"):
         self.orders = {}
-        self.account = types.SimpleNamespace(cash="20000.00")
+        self.initial_cash = float(initial_cash_usd)
         self.fail_account = False
+        self.fail_positions = False
 
     def submit_order(self, req):
         self.orders[req.client_order_id] = types.SimpleNamespace(
+            symbol=req.symbol, side=str(req.side), qty=int(req.qty),
             filled_qty="0", filled_avg_price=None, status="new")
         return self.orders[req.client_order_id]
 
@@ -75,21 +87,40 @@ class FakeBroker:
         return self.orders[oid]
 
     def get_all_positions(self):
-        return []
+        if self.fail_positions:
+            raise RuntimeError("positions api down")
+        net = {}
+        for o in self.orders.values():
+            fq = int(float(o.filled_qty or 0))
+            if fq == 0:
+                continue
+            side = o.side.lower()
+            signed = fq if side == "buy" else -fq
+            net[o.symbol] = net.get(o.symbol, 0) + signed
+        return [types.SimpleNamespace(symbol=s, qty=str(q)) for s, q in net.items() if q]
 
     def get_account(self):
         if self.fail_account:
             raise RuntimeError("account api down")
-        return self.account
+        cash = self.initial_cash
+        for o in self.orders.values():
+            fq = int(float(o.filled_qty or 0))
+            if fq == 0:
+                continue
+            px = float(o.filled_avg_price or 0.0)
+            side = o.side.lower()
+            signed = fq if side == "buy" else -fq
+            cash -= signed * px
+        return types.SimpleNamespace(cash=f"{cash:.2f}")
 
     def cancel_order_by_client_order_id(self, oid):
         self.orders[oid].status = "cancelled"
 
-    def fill_all(self, price="100.00"):
-        for o in self.orders.values():
-            o.status = "filled"
-            o.filled_avg_price = price
-            # filled_qty set by caller per order qty; default handled below.
+    def set_fill(self, oid, qty, price="100.00"):
+        o = self.orders[oid]
+        o.filled_qty = str(qty)
+        o.filled_avg_price = price
+        o.status = "filled" if qty >= o.qty else "partially_filled"
 
 def _install_venue(sx, broker):
     v = AlpacaPaperVenue()
@@ -99,52 +130,78 @@ def _install_venue(sx, broker):
     sx["gw"].venue = v
     return v
 
+def _step(sx, date, wall):
+    return run_paper_step(sx, _state(), {"m1": _active()}, _fc(),
+                          new_trade_date=date, new_mark_wall=wall,
+                          new_marks=MARKS, allocator=solve_allocation,
+                          cost_bps=0, min_trade_bps=10)
+
 def test_no_ledger_fill_until_broker_reports(tmp_path, monkeypatch):
     monkeypatch.setenv("ALPACA_API_KEY", "PK"); monkeypatch.setenv("ALPACA_SECRET_KEY", "SK")
     sx = build(str(tmp_path), cash=2_000_000, positions={}, marks=MARKS)
     broker = FakeBroker()
-    _install_venue(sx, broker)
+    venue = _install_venue(sx, broker)
 
-    rep = run_paper_step(sx, _state(), {"m1": _active()}, _fc(),
-                         new_trade_date=101, new_mark_wall=1_000_100,
-                         new_marks=MARKS, allocator=solve_allocation)
+    rep = _step(sx, 101, 1_000_100)
     assert rep.intents_submitted > 0
     # Broker still "new" -> no verified fills -> ledger stays flat.
     assert rep.filled_orders == 0
     assert not any(q > 0 for q in sx["ledger"].state.positions.values())
 
-    # Now the broker reports fills for every submitted order.
-    for oid, o in broker.orders.items():
-        vo = sx["venue"].orders[oid]
-        o.filled_qty = str(vo.qty)
-        o.filled_avg_price = "100.00"
-        o.status = "filled"
+    # Broker confirms fills for the submitted (working) orders.
+    for oid in list(broker.orders):
+        vo = venue.orders[oid]
+        broker.set_fill(oid, vo.qty)
 
-    rep2 = run_paper_step(sx, _state(), {"m1": _active()}, _fc(),
-                          new_trade_date=102, new_mark_wall=1_000_200,
-                          new_marks=MARKS, allocator=solve_allocation)
+    rep2 = _step(sx, 102, 1_000_200)
     assert rep2.filled_orders > 0
     assert any(q > 0 for q in sx["ledger"].state.positions.values())
     assert sx["gw"]._reconcile_snapshot() is True
+    assert sx["flags"].exec == "OK"
+
+def test_partial_fill_then_completion_is_incremental(tmp_path, monkeypatch):
+    monkeypatch.setenv("ALPACA_API_KEY", "PK"); monkeypatch.setenv("ALPACA_SECRET_KEY", "SK")
+    sx = build(str(tmp_path), cash=2_000_000, positions={}, marks=MARKS)
+    broker = FakeBroker()
+    venue = _install_venue(sx, broker)
+    _step(sx, 101, 1_000_100)
+    oid = next(iter(broker.orders))
+    vo = venue.orders[oid]
+    full = vo.qty
+    broker.set_fill(oid, full // 2)
+    rep2 = _step(sx, 102, 1_000_200)
+    assert rep2.filled_orders > 0
+    pos_after_partial = dict(sx["ledger"].state.positions)
+    broker.set_fill(oid, full)
+    rep3 = _step(sx, 103, 1_000_300)
+    assert rep3.filled_orders > 0
+    assert sx["ledger"].state.positions[vo.symbol] > pos_after_partial.get(vo.symbol, 0)
+    assert sx["gw"]._reconcile_snapshot() is True
+
+def test_duplicate_poll_is_idempotent(tmp_path, monkeypatch):
+    monkeypatch.setenv("ALPACA_API_KEY", "PK"); monkeypatch.setenv("ALPACA_SECRET_KEY", "SK")
+    sx = build(str(tmp_path), cash=2_000_000, positions={}, marks=MARKS)
+    broker = FakeBroker()
+    venue = _install_venue(sx, broker)
+    _step(sx, 101, 1_000_100)
+    oid = next(iter(broker.orders))
+    broker.set_fill(oid, venue.orders[oid].qty)
+    first = venue.poll_fills()
+    assert len(first) == 1
+    # No broker change -> a second poll emits nothing (cumulative idempotency).
+    second = venue.poll_fills()
+    assert second == []
 
 def test_incomplete_snapshot_blocks_fill_application(tmp_path, monkeypatch):
     monkeypatch.setenv("ALPACA_API_KEY", "PK"); monkeypatch.setenv("ALPACA_SECRET_KEY", "SK")
     sx = build(str(tmp_path), cash=2_000_000, positions={}, marks=MARKS)
     broker = FakeBroker()
-    _install_venue(sx, broker)
-
-    run_paper_step(sx, _state(), {"m1": _active()}, _fc(),
-                   new_trade_date=101, new_mark_wall=1_000_100,
-                   new_marks=MARKS, allocator=solve_allocation)
-    for oid, o in broker.orders.items():
-        vo = sx["venue"].orders[oid]
-        o.filled_qty = str(vo.qty); o.filled_avg_price = "100.00"; o.status = "filled"
-
-    # Account sync fails -> snapshot incomplete -> Gateway must not apply fills.
+    venue = _install_venue(sx, broker)
+    _step(sx, 101, 1_000_100)
+    for oid in list(broker.orders):
+        broker.set_fill(oid, venue.orders[oid].qty)
     broker.fail_account = True
-    rep2 = run_paper_step(sx, _state(), {"m1": _active()}, _fc(),
-                          new_trade_date=102, new_mark_wall=1_000_200,
-                          new_marks=MARKS, allocator=solve_allocation)
+    rep2 = _step(sx, 102, 1_000_200)
     assert rep2.filled_orders == 0
     assert not any(q > 0 for q in sx["ledger"].state.positions.values())
     assert sx["flags"].exec == "DISCONNECTED"

@@ -1,5 +1,17 @@
 #!/usr/bin/env python3
-"""Exploratory paper simulation. No alpha claim; Phase 2 SE remains disabled."""
+"""Exploratory paper simulation. No alpha claim; Phase 2 SE remains disabled.
+
+Integration (Mission 02):
+  - Regime/survivor selector weights flow into run_cycle via
+    forecast["selector_weights"] and tilt the model blend BEFORE allocation.
+  - Attribution uses the existing leave-one-out run_paper_session driver
+    (after-cost, horizon-isolated, no double counting). Probation models
+    correctly receive no observations; the authority deadlock is by design.
+  - Signals use information ending at i-1 (no look-ahead).
+  - Survivor factor data, when supplied, is filtered to rows strictly before
+    each simulation date. The 212-predictor battery itself is an external
+    artifact; this runner only consumes a pre-computed factor-return CSV.
+"""
 from __future__ import annotations
 
 import argparse
@@ -18,13 +30,16 @@ from quant_m1.universe import etf_instruments
 from quant_m1.meta.state import MarketState
 from quant_m1.meta.contribution import ContributionTracker
 from quant_m1.allocate.cost_aware import cost_aware_allocator
-from quant_m1.orchestrator.paper_loop import run_paper_step
+from quant_m1.orchestrator.paper_loop import run_paper_session
 from quant_m1.portfolio.covariance import ledoit_wolf_constant_correlation
-from quant_m1.meta.selector import select_weights, renormalize_available
+from quant_m1.meta.selector import select_weights_with_survivors, renormalize_available
 from quant_m1.integration.selector_executor import apply_selector_weights
 from quant_m1.research.signals import momentum_signal, reversal_signal
+from quant_m1.research.survivor_factors import factor_integration_report
 
-MODEL_IDS = ["momentum_21", "reversal_5"]
+MODEL_ID = "mom_21d_h1"
+REV_ID = "rev_5d_h1"
+MODEL_IDS = [MODEL_ID, REV_ID]
 AUTHORITY_NOTE = "No model has earned positive authority"
 TRADING_DAYS = 252
 
@@ -38,6 +53,22 @@ def load_panel(path: str) -> pd.DataFrame:
     if not close.index.is_monotonic_increasing:
         close = close.sort_index()
     return close
+
+def _load_survivors_safe(path: str | None) -> pd.DataFrame | None:
+    """Load a pre-computed survivor factor-return CSV, or None.
+
+    Fail-safe: a missing/unreadable/empty file returns None so the selector
+    falls back to pre-registered regime weights. This never fabricates data.
+    """
+    if path is None:
+        return None
+    try:
+        df = pd.read_csv(path, index_col=0, parse_dates=True)
+        if df.empty:
+            return None
+        return df.sort_index()
+    except Exception:
+        return None
 
 def _nav_cents(ledger, prices: dict) -> int:
     state = ledger.state
@@ -75,6 +106,8 @@ def run_simulation(
     band_frac: float = 0.25,
     risk_aversion: float = 2.0,
     workdir: str | None = None,
+    survivor_path: str | None = None,
+    blend_alpha: float = 0.5,
 ) -> dict:
     if isinstance(cash, bool) or not isinstance(cash, int) or cash <= 0:
         raise ValueError("cash must be positive integer cents")
@@ -84,6 +117,13 @@ def run_simulation(
         raise ValueError("band_frac must be in [0, 1]")
     if cost_bps < 0 or min_trade_bps < 0:
         raise ValueError("basis-point parameters must be nonnegative")
+    if (
+        isinstance(blend_alpha, bool)
+        or not isinstance(blend_alpha, (int, float))
+        or not math.isfinite(blend_alpha)
+        or not 0.0 <= blend_alpha <= 1.0
+    ):
+        raise ValueError("blend_alpha must be finite and in [0, 1]")
 
     symbols = sorted(panel.columns.tolist())
     if not symbols:
@@ -113,19 +153,19 @@ def run_simulation(
         raise ValueError("starting NAV differs from requested cash")
 
     trackers = {
-        "momentum_21": ContributionTracker(
-            half_life_obs=60.0,
-            kappa=1.0,
-            probation_obs=30,
-            horizon_days=1,
+        MODEL_ID: ContributionTracker(
+            half_life_obs=60.0, kappa=1.0, probation_obs=30, horizon_days=1,
         ),
-        "reversal_5": ContributionTracker(
-            half_life_obs=60.0,
-            kappa=1.0,
-            probation_obs=30,
-            horizon_days=1,
+        REV_ID: ContributionTracker(
+            half_life_obs=60.0, kappa=1.0, probation_obs=30, horizon_days=1,
         ),
     }
+
+    survivors = _load_survivors_safe(survivor_path)
+    survivor_wiring = survivors is not None
+
+    signal_families = {"momentum": [MODEL_ID], "reversal": [REV_ID]}
+    availability = {"momentum": True, "reversal": True, "carry": False}
 
     rows = []
     skipped = 0
@@ -142,30 +182,18 @@ def run_simulation(
             continue
         prices = {s: int(round(row[s] * 100)) for s in symbols}
 
+        # Both estimates use information ending at i-1.
         returns = panel.iloc[i - cov_window:i].pct_change(fill_method=None).dropna().values
         covariance, shrinkage = ledoit_wolf_constant_correlation(returns)
         correlation = np.corrcoef(returns, rowvar=False)
         if n_assets > 1:
-            avg_corr = float(
-                correlation[~np.eye(n_assets, dtype=bool)].mean()
-            )
+            avg_corr = float(correlation[~np.eye(n_assets, dtype=bool)].mean())
         else:
             avg_corr = 0.0
-        vol_ann = float(
-            returns.mean(axis=1).std(ddof=1) * math.sqrt(TRADING_DAYS)
-        )
+        vol_ann = float(returns.mean(axis=1).std(ddof=1) * math.sqrt(TRADING_DAYS))
 
-        # Calculate signals
-        mom_sig = momentum_signal(panel, i, 21)
-        rev_sig = reversal_signal(panel, i, 5)
-        
-        model_signals = {
-            "momentum_21": mom_sig,
-            "reversal_5": rev_sig,
-        }
-        
-        # Regime-aware selector weights
-        sel_weights = select_weights(MarketState(
+        drawdown = prospective_drawdown_bps(ledger, prices)
+        market_state = MarketState(
             as_of=date.isoformat(),
             avg_corr=avg_corr,
             vol_ann=vol_ann,
@@ -173,30 +201,30 @@ def run_simulation(
             data_age_secs=0,
             model_disagreement=0.0,
             n_assets=n_assets,
-            drawdown_bps=prospective_drawdown_bps(ledger, prices),
+            drawdown_bps=drawdown,
             drawdown_trigger_bps=cfg.mandate.drawdown_trigger_bps,
-        ))
-        avail = {"momentum": True, "reversal": True, "carry": False}
-        eff_weights = renormalize_available(sel_weights, avail)
-        
-        signal_families = {
-            "momentum": ["momentum_21"],
-            "reversal": ["reversal_5"],
-        }
-        
-        signal_weights = apply_selector_weights(eff_weights, signal_families)
-        
-        # Normalize signal weights for meta_weights compatibility
-        total_sw = sum(signal_weights.values())
-        if total_sw > 0:
-            signal_weights = {k: v / total_sw for k, v in signal_weights.items()}
-        else:
-            signal_weights = {"momentum_21": 0.5, "reversal_5": 0.5}
-            
+        )
+
+        # Signals end at i-1 (no look-ahead relative to execution at day i marks).
+        mom_sig = momentum_signal(panel, i - 1, 21)
+        rev_sig = reversal_signal(panel, i - 1, 5)
+
+        # Survivor report uses ONLY rows strictly before the simulation date.
+        survivor_active = False
+        report = None
+        if survivor_wiring:
+            hist = survivors[survivors.index < date]
+            survivor_active = bool(len(hist) > 0)
+            if survivor_active:
+                report = factor_integration_report(hist, regime=market_state.regime.value)
+
+        family_weights = select_weights_with_survivors(market_state, report, blend_alpha)
+        eff_family = renormalize_available(family_weights, availability)
+        selector_weights = apply_selector_weights(eff_family, signal_families)
+
         forecast = {
-            "model_signals": {
-                k: v * signal_weights.get(k, 0.0) for k, v in model_signals.items()
-            },
+            "model_signals": {MODEL_ID: mom_sig, REV_ID: rev_sig},
+            "selector_weights": selector_weights,
             "cov": covariance,
             "risk_aversion": risk_aversion,
             "horizon_days": 1,
@@ -204,22 +232,10 @@ def run_simulation(
             "band_frac": band_frac,
         }
 
-        def _attribution_fn(contribution: float) -> dict:
-            return {k: contribution * w for k, w in signal_weights.items() if w > 0}
-
-        report = run_paper_step(
+        # Existing leave-one-out attribution driver (after-cost, horizon-isolated).
+        session = run_paper_session(
             sx,
-            MarketState(
-                as_of=date.isoformat(),
-                avg_corr=avg_corr,
-                vol_ann=vol_ann,
-                liquidity_score=1.0,
-                data_age_secs=0,
-                model_disagreement=0.0,
-                n_assets=n_assets,
-                drawdown_bps=prospective_drawdown_bps(ledger, prices),
-                drawdown_trigger_bps=cfg.mandate.drawdown_trigger_bps,
-            ),
+            market_state,
             trackers,
             forecast,
             new_trade_date=ledger.state.trade_date + 1,
@@ -228,24 +244,21 @@ def run_simulation(
             allocator=cost_aware_allocator,
             min_trade_bps=min_trade_bps,
             cost_bps=cost_bps,
-            attribution=_attribution_fn,
+            attribute=True,
         )
+        report_step = session.step
 
         nav = ledger.state.nav()
         cash_value = ledger.state.cash_settled + ledger.state.receivable_total()
-        gross_value = sum(
-            q * prices[s] for s, q in ledger.state.positions.items() if q
-        )
+        gross_value = sum(q * prices[s] for s, q in ledger.state.positions.items() if q)
         filled_cost = sum(order.filled_cost for order in ledger.state.working)
-        filled_notional = sum(
-            order.filled_notional for order in ledger.state.working
-        )
+        filled_notional = sum(order.filled_notional for order in ledger.state.working)
         day_cost = filled_cost - cumulative_cost
         day_notional = filled_notional - cumulative_notional
         cumulative_cost, cumulative_notional = filled_cost, filled_notional
 
-        intents_total += report.intents_submitted
-        if AUTHORITY_NOTE in report.note:
+        intents_total += report_step.intents_submitted
+        if AUTHORITY_NOTE in report_step.note:
             authority_blocks += 1
 
         rows.append({
@@ -253,18 +266,20 @@ def run_simulation(
             "nav_cents": nav,
             "cash_frac": cash_value / nav if nav else 1.0,
             "gross_frac": gross_value / nav if nav else 0.0,
-            "drawdown_bps": prospective_drawdown_bps(ledger, prices),
+            "drawdown_bps": drawdown,
             "drawdown_trigger_bps": cfg.mandate.drawdown_trigger_bps,
             "avg_corr": avg_corr,
             "vol_ann": vol_ann,
             "shrinkage": float(shrinkage),
-            "intents_submitted": report.intents_submitted,
-            "intents_rejected": report.intents_rejected,
-            "filled_orders": report.filled_orders,
+            "intents_submitted": report_step.intents_submitted,
+            "intents_rejected": report_step.intents_rejected,
+            "filled_orders": report_step.filled_orders,
             "cost_cents": day_cost,
             "executed_notional_cents": day_notional,
-            "blocked": report.blocked,
-            "note": report.note,
+            "blocked": report_step.blocked,
+            "note": report_step.note,
+            "selector_weights": dict(selector_weights),
+            "survivor_active": survivor_active,
         })
 
     daily = pd.DataFrame(rows).set_index("date")
@@ -290,6 +305,7 @@ def run_simulation(
         "equal_weight_net": float(buy_hold.mean()) - entry_cost,
     }
 
+    # Backward-compatible names required by the runner integration contract.
     if "SPY" in symbols:
         spy_gross = float(buy_hold["SPY"])
         baselines["spy_buy_hold_gross"] = spy_gross
@@ -320,10 +336,14 @@ def run_simulation(
         "registered_symbols": symbols,
         "mandate_version": cfg.mandate.version,
         "config_digest": cfg.mandate.digest(),
+        "model_id": MODEL_ID,
         "model_ids": MODEL_IDS,
+        "tracker_snapshot": trackers[MODEL_ID].snapshot(),
         "tracker_snapshots": {k: v.snapshot() for k, v in trackers.items()},
         "workdir": workdir,
         "allocator": "cost_aware_allocator",
+        "survivor_wiring": survivor_wiring,
+        "blend_alpha": float(blend_alpha),
     }
     daily.to_csv(os.path.join(workdir, "daily.csv"))
     return {"daily": daily, "summary": summary, "system": sx}
@@ -345,6 +365,7 @@ def format_report(result: dict) -> str:
         f"Intents: {s['intents_submitted_total']}",
         f"Authority-blocked days: {s['authority_blocks']}/{s['days']}",
         f"Allocator: {s['allocator']}",
+        f"Survivor wiring: {s['survivor_wiring']} (blend_alpha={s['blend_alpha']:.2f})",
         "-" * 64,
         f"Cash baseline: {b['cash']:.2%}",
         f"{b['benchmark_symbol']} buy-and-hold gross/net: "
@@ -374,6 +395,8 @@ def format_report(result: dict) -> str:
         "Limitations:",
         "- Back-adjusted, non-PIT panel; no confirmatory alpha claim.",
         "- Momentum/reversal magnitudes are uncalibrated placeholders.",
+        "- Survivor factors are academic LS reference portfolios, not tradeable;",
+        "  the 212-predictor battery is an external artifact, not reproduced here.",
         "- Liquidity, ADV, beta, data age, and disagreement use assumptions.",
         "- Phase 2 SE path remains disabled pending null-suite pass and owner approval.",
         "- Cost-aware allocator engaged; friction reduction is mechanical, not alpha.",
@@ -390,6 +413,8 @@ def main() -> None:
     parser.add_argument("--cost-bps", type=int, default=5)
     parser.add_argument("--min-trade-bps", type=int, default=5)
     parser.add_argument("--band-frac", type=float, default=0.25)
+    parser.add_argument("--survivor-path", default=None)
+    parser.add_argument("--blend-alpha", type=float, default=0.5)
     args = parser.parse_args()
 
     panel = load_panel(args.panel)
@@ -401,6 +426,8 @@ def main() -> None:
         cost_bps=args.cost_bps,
         min_trade_bps=args.min_trade_bps,
         band_frac=args.band_frac,
+        survivor_path=args.survivor_path,
+        blend_alpha=args.blend_alpha,
     )
     print(format_report(result))
     print(

@@ -1,14 +1,13 @@
-"""Paper-session orchestration and optional delayed paired attribution.
+"""Paper-session orchestration with optional delayed paired attribution.
 
 Execution always passes through the existing Risk Kernel and Gateway. Immediate
 NAV movement is an execution/accounting diagnostic. When an outcome_queue is
 supplied, predictive tracker updates wait for a complete future horizon.
 
-Legacy callers that do not supply outcome_queue retain the historical callback
-and immediate leave-one-out behavior. Mission 08 runner integration supplies a
-queue explicitly.
+Legacy callers that supply neither outcome_queue nor execution_as_of retain the
+historical callback and immediate leave-one-out behavior.
 
-RESEARCH / PAPER ONLY. No live transport or real-capital deployment.
+RESEARCH / PAPER ONLY. No live transport and no real-capital deployment.
 """
 from __future__ import annotations
 
@@ -161,10 +160,7 @@ def _advance_session(
         ledger.advance_session(new_trade_date, new_mark_wall, dict(new_marks))
         gateway.log.append(
             "SESSION_ADVANCE",
-            {
-                "trade_date": new_trade_date,
-                "mark_wall": new_mark_wall,
-            },
+            {"trade_date": new_trade_date, "mark_wall": new_mark_wall},
             clock.next(),
         )
         gateway._persist()
@@ -184,19 +180,29 @@ def run_paper_step(
     cost_bps: int = 10,
     attribution: Optional[Callable[[float], Mapping[str, float]]] = None,
     outcome_queue: Optional[MaturityQueue] = None,
+    execution_as_of: Optional[str] = None,
     execution_price_source: str = "session_marks",
 ) -> PaperStepReport:
-    """Execute one paper step without silently changing the fill model.
+    """Execute one paper step without changing the fill model.
 
-    ``attribution`` is the legacy immediate callback. It is deliberately not
-    invoked when ``outcome_queue`` is supplied; delayed paired attribution is
-    then owned by run_paper_session().
+    execution_as_of is the timestamp of the price actually used for marks and
+    fills. It defaults to market_state.as_of only for legacy callers that do
+    not distinguish decision time from execution time.
+
+    attribution is the legacy immediate callback and is deliberately ignored
+    when outcome_queue is supplied.
     """
     ledger, gateway, venue = sx["ledger"], sx["gw"], sx["venue"]
     instruments = sx["instruments"]
 
     if not isinstance(execution_price_source, str) or not execution_price_source:
         raise ValueError("execution_price_source must be a non-empty string")
+
+    resolved_execution_as_of = (
+        market_state.as_of if execution_as_of is None else execution_as_of
+    )
+    if not isinstance(resolved_execution_as_of, str) or not resolved_execution_as_of:
+        raise ValueError("execution_as_of must be a non-empty ISO timestamp")
 
     if gateway._divergence_latched:
         nav = ledger.state.nav()
@@ -216,6 +222,7 @@ def run_paper_step(
             blocked=True,
             note="Divergence latched; no new risk, no learning.",
             decision_as_of=market_state.as_of,
+            execution_as_of=resolved_execution_as_of,
             execution_price_source=execution_price_source,
             predictive_status="blocked",
         )
@@ -243,10 +250,7 @@ def run_paper_step(
 
     _advance_session(sx, new_trade_date, new_mark_wall, new_marks)
     record = run_cycle(
-        market_state,
-        trackers,
-        forecasts=forecasts,
-        allocator=allocator,
+        market_state, trackers, forecasts=forecasts, allocator=allocator
     )
 
     generated = submitted = rejected = filled = 0
@@ -295,9 +299,7 @@ def run_paper_step(
                 if venue_order is None or venue_order["cum_qty"] >= order.qty:
                     continue
                 event = venue.fill(
-                    order.order_id,
-                    order.remaining,
-                    price=order.price,
+                    order.order_id, order.remaining, price=order.price
                 )
                 outcome = gateway.process(event)
                 if outcome in _ACCEPTED_FILL:
@@ -327,7 +329,7 @@ def run_paper_step(
             note="Divergence latched during step; contribution not learned.",
             rejection_reasons=reasons,
             decision_as_of=market_state.as_of,
-            execution_as_of=market_state.as_of,
+            execution_as_of=resolved_execution_as_of,
             execution_price_source=execution_price_source,
             predictive_status="blocked",
         )
@@ -356,14 +358,14 @@ def run_paper_step(
         note=note,
         rejection_reasons=reasons,
         decision_as_of=market_state.as_of,
-        execution_as_of=market_state.as_of,
+        execution_as_of=resolved_execution_as_of,
         execution_price_source=execution_price_source,
         predictive_status=predictive_status,
     )
 
 
 def _shadow_system(real_sx, start: Mapping, tmpdir: str):
-    """Construct an isolated counterfactual bound to the real mandate."""
+    """Isolated counterfactual bound to the real mandate and universe."""
     from ..system import build as _build
 
     real_cfg = real_sx["cfg"]
@@ -390,14 +392,12 @@ def _shadow_system(real_sx, start: Mapping, tmpdir: str):
         shadow[component].scenarios = real_sx["scenarios"]
 
     shadow["ledger"].propagate_config(
-        real_cfg.mandate.version,
-        real_cfg.mandate.digest(),
+        real_cfg.mandate.version, real_cfg.mandate.digest()
     )
     shadow["ledger"].state.receivables = tuple(start["receivables"])
     shadow["ledger"].state.peak_nav = start["peak_nav"]
     shadow["ledger"].last_settled_session = start.get(
-        "last_settled_session",
-        -1,
+        "last_settled_session", -1
     )
     shadow["ledger"].persist()
     return shadow
@@ -422,37 +422,37 @@ def _observation_id(
     return hashlib.sha256(payload.encode("utf-8")).hexdigest()
 
 
-def _apply_matured(trackers: Mapping, matured: list[dict]) -> list[str]:
-    updated: list[str] = []
+def _apply_matured(trackers: Mapping, matured: list) -> list:
+    updated = []
     for record in matured:
-        model_id = record["model_id"]
-        tracker = trackers.get(model_id)
+        tracker = trackers.get(record["model_id"])
         if tracker is None:
             continue
         tracker.update(
-            record["value"],
-            horizon_days=record["horizon_days"],
+            record["value"], horizon_days=record["horizon_days"]
         )
-        updated.append(model_id)
+        updated.append(record["model_id"])
     return updated
 
 
 def _legacy_loo(
     sx,
-    start: Mapping,
-    market_state: MarketState,
-    trackers: Mapping,
-    forecasts: Mapping,
-    step: PaperStepReport,
+    start,
+    market_state,
+    trackers,
+    forecasts,
+    step,
     *,
-    new_trade_date: int,
-    new_mark_wall: int,
-    new_marks: Mapping[str, int],
-    allocator: Callable,
-    min_trade_bps: int,
-    cost_bps: int,
+    new_trade_date,
+    new_mark_wall,
+    new_marks,
+    allocator,
+    min_trade_bps,
+    cost_bps,
+    execution_as_of,
+    execution_price_source,
 ) -> dict:
-    contributions: dict[str, float] = {}
+    contributions: dict = {}
     active = [
         name
         for name, tracker in trackers.items()
@@ -480,6 +480,8 @@ def _legacy_loo(
                 allocator=allocator,
                 min_trade_bps=min_trade_bps,
                 cost_bps=cost_bps,
+                execution_as_of=execution_as_of,
+                execution_price_source=execution_price_source,
             )
             if not shadow_step.blocked:
                 contributions[model_id] = (
@@ -506,16 +508,17 @@ def run_paper_session(
     attribute=True,
     outcome_queue: Optional[MaturityQueue] = None,
     outcome_store_path: Optional[str] = None,
+    execution_as_of: Optional[str] = None,
     execution_price_source: str = "session_marks",
 ):
-    """Run a paper session and optionally record delayed paired outcomes.
+    """Run one paper session; optionally record delayed paired outcomes.
 
-    With outcome_queue, each active model is compared with a book rebuilt from
-    the identical pre-decision state. Both post-execution books are persisted
+    With outcome_queue, each active model is compared against a book rebuilt
+    from the identical pre-decision state. Both post-execution books are stored
     as pending. Only matured records update trackers.
 
-    outcome_store_path is required when a queue is supplied so pending records
-    survive process restart. Existing legacy calls need neither argument.
+    outcome_store_path is required with outcome_queue so pending records survive
+    restart. Legacy calls need neither argument.
     """
     if outcome_queue is not None and outcome_store_path is None:
         raise ValueError("outcome_store_path is required with outcome_queue")
@@ -544,11 +547,12 @@ def run_paper_session(
         min_trade_bps=min_trade_bps,
         cost_bps=cost_bps,
         outcome_queue=outcome_queue,
+        execution_as_of=execution_as_of,
         execution_price_source=execution_price_source,
     )
 
-    contributions: dict[str, float] = {}
-    pending: list[str] = []
+    contributions: dict = {}
+    pending: list = []
 
     if not attribute or step.blocked or step.starting_nav <= 0:
         return PaperSessionReport(
@@ -573,6 +577,8 @@ def run_paper_session(
             allocator=allocator,
             min_trade_bps=min_trade_bps,
             cost_bps=cost_bps,
+            execution_as_of=execution_as_of,
+            execution_price_source=execution_price_source,
         )
         if contributions:
             apply_realized(trackers, contributions, horizon_days=1)
@@ -599,13 +605,9 @@ def run_paper_session(
     ]
 
     for model_id in active:
-        tracker = trackers[model_id]
-        horizon_days = getattr(tracker, "horizon_days", 1)
+        horizon_days = getattr(trackers[model_id], "horizon_days", 1)
         obs_id = _observation_id(
-            model_id,
-            market_state.as_of,
-            new_trade_date,
-            horizon_days,
+            model_id, market_state.as_of, new_trade_date, horizon_days
         )
         if outcome_queue.get(obs_id) is not None:
             continue
@@ -630,6 +632,7 @@ def run_paper_session(
                 min_trade_bps=min_trade_bps,
                 cost_bps=cost_bps,
                 outcome_queue=outcome_queue,
+                execution_as_of=execution_as_of,
                 execution_price_source=execution_price_source,
             )
             if shadow_step.blocked:

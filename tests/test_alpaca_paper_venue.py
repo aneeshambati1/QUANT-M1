@@ -162,7 +162,7 @@ def test_insufficient_power_rejects(venue):
     venue.send("O1", "SPY", "BUY", 10, 500_00)
     assert venue.orders["O1"].status == "REJECTED"
 
-# ---- New fail-closed lifecycle tests (Mission 02, Finding E) ----
+# ---- Fail-closed snapshot tests (genuine sync failures) ----
 
 def test_snapshot_none_when_position_sync_fails(venue):
     venue._api.get_all_positions.side_effect = RuntimeError("api down")
@@ -185,10 +185,30 @@ def test_snapshot_recovers_after_transient_failure(venue):
     s = venue.snapshot()
     assert s is not None and s["complete"] is True
 
+# ---- Corrected cancel semantics (Mission 03, Finding B) ----
+
 def test_cancel_ack_failure_does_not_fabricate_cancelled(venue):
+    """A failed cancel REQUEST must not fabricate CANCELLED. A later successful
+    broker query confirms the order is still working, and the snapshot is
+    truthful and complete (NOT forced to None)."""
     venue.send("O1", "SPY", "BUY", 10, 500_00)
+    # Broker cancel request fails.
     venue._api.cancel_order_by_client_order_id.side_effect = RuntimeError("api down")
     ev = venue.cancel_ack("O1")
     assert ev.kind == "CANCEL_REJECT"
     assert venue.orders["O1"].status != "CANCELLED"
-    assert venue.snapshot() is None
+    # A subsequent successful broker query shows the order still working.
+    working = types.SimpleNamespace(filled_qty="0", filled_avg_price=None, status="new")
+    venue._api.get_order_by_client_order_id.return_value = working
+    venue._api.get_order_by_client_order_id.side_effect = None
+    s = venue.snapshot()
+    assert s is not None and s["complete"] is True
+    assert s["orders"]["O1"]["status"] == "ACKNOWLEDGED"
+    assert s["orders"]["O1"]["cum_qty"] == 0
+
+def test_cancel_ack_success_marks_cancelled(venue):
+    venue.send("O1", "SPY", "BUY", 10, 500_00)
+    venue._api.cancel_order_by_client_order_id.return_value = None
+    ev = venue.cancel_ack("O1")
+    assert ev.kind == "CANCEL_ACK"
+    assert venue.orders["O1"].status == "CANCELLED"

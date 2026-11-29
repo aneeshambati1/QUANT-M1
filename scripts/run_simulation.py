@@ -2,16 +2,19 @@
 """Exploratory paper simulation. No alpha claim; Phase 2 SE remains disabled.
 
 Mission 03 corrections:
-  - Survivor timestamps normalized to UTC via pd.to_datetime(utc=True), which
-    handles naive AND mixed-offset aware input; strict survivor_ts < t.
-  - Probation evaluation uses PAIRED after-cost marginal attribution: baseline
-    is the eligible-model blend (cash if none), candidate adds the probation
-    model at a bounded coefficient. Standalone market beta earns no authority.
-  - Adaptive learning is tagged with the PREDICTION-TIME regime and can persist.
-  - Selector weights flow into run_cycle (unscaled signals); contribution
-    authority still gates. Probation/adaptive paths are opt-in (default OFF),
-    preserving the fail-closed cold-start contract.
-  - Signals use information ending at i-1 (no look-ahead).
+  - DECISION/EXECUTION TIMELINE: signals use information through i-1; current
+    weights, selector, cycle, and new_marks use PREVIOUS CLOSE prices[i-1].
+    The i-th close is the OUTCOME for next-day drawdown and attribution, never
+    the price at which today's orders are assumed to execute.
+  - RISK-POLICY INPUTS: liquidity_score=None (unknown offline); data_age_secs=0
+    is honest for an offline panel; model_disagreement is the std of available
+    model signals when >= 2 present, else None.
+  - ADAPTIVE LEARNING: receives observations from both probation (paired
+    virtual marginal) AND active (run_paper_session LOO) paths, tagged with
+    prediction-time regime. Chronologically protected via adaptive state
+    schema v2 (last_update_as_of).
+  - Probation and active attribution remain separate estimators (explicit
+    transition, not silently mixed).
 """
 from __future__ import annotations
 
@@ -31,9 +34,7 @@ from quant_m1.universe import etf_instruments
 from quant_m1.meta.state import MarketState
 from quant_m1.meta.contribution import ContributionTracker, weights as meta_weights
 from quant_m1.allocate.cost_aware import cost_aware_allocator
-from quant_m1.orchestrator.paper_loop import run_paper_session
-from quant_m1.orchestrator.mapping import blend_signals
-from quant_m1.orchestrator.cycle import _selector_effective_weights
+from quant_m1.orchestrator.paper_loop import run_paper_session, run_paper_step
 from quant_m1.portfolio.covariance import ledoit_wolf_constant_correlation
 from quant_m1.meta.selector import select_weights_with_survivors, renormalize_available
 from quant_m1.integration.selector_executor import apply_selector_weights
@@ -62,9 +63,6 @@ def load_panel(path: str) -> pd.DataFrame:
     return close
 
 def _load_survivors_safe(path: str | None) -> pd.DataFrame | None:
-    """Load a survivor factor CSV normalized to UTC. Fail-safe to None on
-    missing/unreadable/empty/invalid/duplicate input. pd.to_datetime(utc=True)
-    handles naive and mixed-offset aware timestamps uniformly."""
     if path is None:
         return None
     try:
@@ -80,7 +78,6 @@ def _load_survivors_safe(path: str | None) -> pd.DataFrame | None:
         return None
 
 def _survivors_before(survivors: pd.DataFrame, date: pd.Timestamp) -> pd.DataFrame:
-    """Strict point-in-time filter: only rows with timestamp < date (UTC)."""
     return survivors[survivors.index < date]
 
 def _nav_cents(ledger, prices: dict) -> int:
@@ -103,6 +100,17 @@ def current_weights(ledger, prices: dict, symbols: list) -> np.ndarray:
     if weights.sum() > 1.0:
         weights /= weights.sum()
     return weights
+
+def _model_disagreement(model_signals: dict) -> float | None:
+    """Std of per-asset model signals across available models. Returns None
+    when fewer than 2 models are available (unknown, not fabricated as 0)."""
+    arrays = [np.asarray(v, dtype=float) for v in model_signals.values()]
+    if len(arrays) < 2:
+        return None
+    if any(a.shape != arrays[0].shape for a in arrays):
+        return None
+    stacked = np.stack(arrays)
+    return float(np.std(stacked, axis=0, ddof=0).mean())
 
 def run_simulation(
     panel: pd.DataFrame,
@@ -142,13 +150,13 @@ def run_simulation(
         raise ValueError("panel has no symbols")
     n_assets = len(symbols)
     min_history = max(cov_window + 1, 22)
-    if len(panel) < min_history + 1:
-        raise ValueError(f"panel too short: need >= {min_history + 1} rows")
+    if len(panel) < min_history + 2:  # +2 so i-1 and i are both valid
+        raise ValueError(f"panel too short: need >= {min_history + 2} rows")
 
-    start_idx = max(len(panel) - days, min_history)
-    first_row = panel.iloc[start_idx]
+    start_idx = max(len(panel) - days, min_history + 1)
+    first_row = panel.iloc[start_idx - 1]  # decision prices for first sim day
     if first_row.isna().any() or (first_row <= 0).any():
-        raise ValueError("invalid first simulation-day prices")
+        raise ValueError("invalid first decision-day prices")
     first_prices = {s: int(round(first_row[s] * 100)) for s in symbols}
 
     workdir = workdir or tempfile.mkdtemp(prefix="quant_sim_")
@@ -160,8 +168,10 @@ def run_simulation(
         raise ValueError("starting NAV differs from requested cash")
 
     trackers = {
-        MODEL_ID: ContributionTracker(half_life_obs=60.0, kappa=1.0, probation_obs=30, horizon_days=1),
-        REV_ID: ContributionTracker(half_life_obs=60.0, kappa=1.0, probation_obs=30, horizon_days=1),
+        MODEL_ID: ContributionTracker(half_life_obs=60.0, kappa=1.0,
+                                      probation_obs=30, horizon_days=1),
+        REV_ID: ContributionTracker(half_life_obs=60.0, kappa=1.0,
+                                    probation_obs=30, horizon_days=1),
     }
 
     survivors = _load_survivors_safe(survivor_path)
@@ -172,7 +182,12 @@ def run_simulation(
     evaluator = ProbationEvaluator() if evaluate_probation else None
     adaptive = None
     if adaptive_meta:
-        adaptive = AdaptiveFamilyWeights.load(adaptive_state_path) if adaptive_state_path else AdaptiveFamilyWeights()
+        if adaptive_state_path and os.path.exists(adaptive_state_path):
+            # Load and verify chronological provenance against sim start.
+            sim_start = panel.index[start_idx].to_pydatetime()
+            adaptive = AdaptiveFamilyWeights.load(adaptive_state_path, as_of=sim_start)
+        else:
+            adaptive = AdaptiveFamilyWeights()
 
     rows = []
     skipped = 0
@@ -181,14 +196,20 @@ def run_simulation(
     authority_blocks = 0
     intents_total = 0
     session = 0
+    probation_obs_recorded = 0
+    active_obs_recorded = 0
 
     for i in range(start_idx, len(panel)):
         date = panel.index[i]
         row = panel.iloc[i]
-        if row.isna().any() or (row <= 0).any():
+        prev_row = panel.iloc[i - 1]  # decision and execution use previous close
+        if row.isna().any() or (row <= 0).any() or prev_row.isna().any() or (prev_row <= 0).any():
             skipped += 1
             continue
-        prices = {s: int(round(row[s] * 100)) for s in symbols}
+        # Decision/execution prices = previous close (no same-day lookahead).
+        decision_prices = {s: int(round(prev_row[s] * 100)) for s in symbols}
+        # Outcome prices = current close (only for attribution and next-day drawdown).
+        outcome_prices = {s: int(round(row[s] * 100)) for s in symbols}
         session += 1
 
         returns = panel.iloc[i - cov_window:i].pct_change(fill_method=None).dropna().values
@@ -197,17 +218,24 @@ def run_simulation(
         avg_corr = float(correlation[~np.eye(n_assets, dtype=bool)].mean()) if n_assets > 1 else 0.0
         vol_ann = float(returns.mean(axis=1).std(ddof=1) * math.sqrt(TRADING_DAYS))
 
-        drawdown = prospective_drawdown_bps(ledger, prices)
-        market_state = MarketState(
-            as_of=date.isoformat(), avg_corr=avg_corr, vol_ann=vol_ann,
-            liquidity_score=1.0, data_age_secs=0, model_disagreement=0.0,
-            n_assets=n_assets, drawdown_bps=drawdown,
-            drawdown_trigger_bps=cfg.mandate.drawdown_trigger_bps,
-        )
+        # Drawdown computed against the decision prices, not today's close.
+        drawdown = prospective_drawdown_bps(ledger, decision_prices)
 
+        # Signals end at i-1 (already the decision horizon).
         mom_sig = momentum_signal(panel, i - 1, 21)
         rev_sig = reversal_signal(panel, i - 1, 5)
         model_signals = {MODEL_ID: mom_sig, REV_ID: rev_sig}
+
+        disagreement = _model_disagreement(model_signals)
+
+        market_state = MarketState(
+            as_of=date.isoformat(), avg_corr=avg_corr, vol_ann=vol_ann,
+            liquidity_score=None,  # unknown offline; not fabricated as 1.0
+            data_age_secs=0,       # honest for offline panel
+            model_disagreement=disagreement,  # None when < 2 models, not 0.0
+            n_assets=n_assets, drawdown_bps=drawdown,
+            drawdown_trigger_bps=cfg.mandate.drawdown_trigger_bps,
+        )
 
         survivor_active = False
         report = None
@@ -228,23 +256,25 @@ def run_simulation(
         eff_family = renormalize_available(family_weights, availability)
         selector_weights = apply_selector_weights(eff_family, signal_families)
 
+        # current_weights uses decision_prices (previous close), NOT today's.
         forecast = {
             "model_signals": model_signals,
             "selector_weights": selector_weights,
             "cov": covariance,
             "risk_aversion": risk_aversion,
             "horizon_days": 1,
-            "current_weights": current_weights(ledger, prices, symbols),
+            "current_weights": current_weights(ledger, decision_prices, symbols),
             "band_frac": band_frac,
         }
 
-        # Paired probation evaluation: score prior predictions (outcome known),
-        # then record new paired virtual books for still-probation models.
+        # Probation: score prior predictions (outcome now known), then record
+        # new paired virtual books for still-probation models.
         if evaluator is not None:
-            for obs in evaluator.evaluate(session, prices):
+            for obs in evaluator.evaluate(session, outcome_prices):
                 m = obs["model"]
                 if m in trackers:
                     trackers[m].update(obs["value"], horizon_days=1)
+                    probation_obs_recorded += 1
                 if adaptive is not None:
                     fam = "momentum" if m == MODEL_ID else "reversal"
                     adaptive.update_from_observation(obs["regime"], fam, obs["value"])
@@ -253,6 +283,8 @@ def run_simulation(
             mu_base = np.zeros(n_assets)
             if any(v > 0.0 for v in cw.values()):
                 try:
+                    from quant_m1.orchestrator.cycle import _selector_effective_weights
+                    from quant_m1.orchestrator.mapping import blend_signals
                     eff = _selector_effective_weights(cw, selector_weights, model_signals)
                     mu_base = blend_signals(eff, model_signals)
                 except (ValueError, KeyError, TypeError):
@@ -269,20 +301,39 @@ def run_simulation(
                             model_id=name, session=session, horizon_days=1,
                             regime=market_state.regime.value,
                             baseline_weights=wb, candidate_weights=wc,
-                            symbols=symbols, entry_marks=prices, cost_bps=cost_bps)
+                            symbols=symbols, entry_marks=decision_prices, cost_bps=cost_bps)
 
+        # Run the paper session. new_marks = decision_prices: execution proxy
+        # at previous close (close-to-close, honest about no OHLC). The i-th
+        # close is NOT used as an execution price.
         session_rep = run_paper_session(
             sx, market_state, trackers, forecast,
             new_trade_date=ledger.state.trade_date + 1,
             new_mark_wall=int(date.timestamp()) + 1,
-            new_marks=prices, allocator=cost_aware_allocator,
+            new_marks=decision_prices, allocator=cost_aware_allocator,
             min_trade_bps=min_trade_bps, cost_bps=cost_bps, attribute=True,
         )
         report_step = session_rep.step
 
+        # ACTIVE attribution: feed LOO contributions to adaptive learning
+        # (previously skipped once models became eligible).
+        if adaptive is not None and session_rep.attributed:
+            for m in session_rep.attributed:
+                v = session_rep.contributions.get(m)
+                if v is None or not math.isfinite(v):
+                    continue
+                fam = "momentum" if m == MODEL_ID else "reversal"
+                adaptive.update_from_observation(market_state.regime.value, fam, v)
+                active_obs_recorded += 1
+
+        # Advance marks to the outcome (today's close) for next day's
+        # decision-side state only. No positions were filled at this price.
+        # (Ledger.advance_session is already called by run_paper_session for
+        # the decision marks; we do NOT call it again with outcome marks.)
+
         nav = ledger.state.nav()
         cash_value = ledger.state.cash_settled + ledger.state.receivable_total()
-        gross_value = sum(q * prices[s] for s, q in ledger.state.positions.items() if q)
+        gross_value = sum(q * decision_prices[s] for s, q in ledger.state.positions.items() if q)
         filled_cost = sum(order.filled_cost for order in ledger.state.working)
         filled_notional = sum(order.filled_notional for order in ledger.state.working)
         day_cost = filled_cost - cumulative_cost
@@ -297,14 +348,21 @@ def run_simulation(
             "date": date, "nav_cents": nav,
             "cash_frac": cash_value / nav if nav else 1.0,
             "gross_frac": gross_value / nav if nav else 0.0,
-            "drawdown_bps": drawdown, "drawdown_trigger_bps": cfg.mandate.drawdown_trigger_bps,
-            "avg_corr": avg_corr, "vol_ann": vol_ann, "shrinkage": float(shrinkage),
+            "drawdown_bps": drawdown,
+            "drawdown_trigger_bps": cfg.mandate.drawdown_trigger_bps,
+            "avg_corr": avg_corr, "vol_ann": vol_ann,
+            "shrinkage": float(shrinkage),
             "intents_submitted": report_step.intents_submitted,
             "intents_rejected": report_step.intents_rejected,
             "filled_orders": report_step.filled_orders,
-            "cost_cents": day_cost, "executed_notional_cents": day_notional,
+            "cost_cents": day_cost,
+            "executed_notional_cents": day_notional,
             "blocked": report_step.blocked, "note": report_step.note,
-            "selector_weights": dict(selector_weights), "survivor_active": survivor_active,
+            "selector_weights": dict(selector_weights),
+            "survivor_active": survivor_active,
+            "liquidity_score": None,
+            "model_disagreement": disagreement,
+            "executed_at": "prev_close",
         })
 
     daily = pd.DataFrame(rows).set_index("date")
@@ -313,7 +371,9 @@ def run_simulation(
     ending_nav = int(daily["nav_cents"].iloc[-1])
 
     if adaptive is not None and adaptive_state_path:
-        adaptive.save(adaptive_state_path)
+        # Record simulation end as_of for chronological protection.
+        sim_end = daily.index[-1].to_pydatetime()
+        adaptive.save(adaptive_state_path, as_of=sim_end)
 
     first_close = panel.iloc[start_idx]
     last_close = panel.iloc[-1]
@@ -360,6 +420,14 @@ def run_simulation(
         "adaptive_meta": bool(adaptive_meta),
         "adaptive_params": adaptive.parameter_count() if adaptive is not None else 0,
         "adaptive_state_scalars": adaptive.state_scalar_count() if adaptive is not None else 0,
+        "probation_obs_recorded": probation_obs_recorded,
+        "active_obs_recorded": active_obs_recorded,
+        "executed_at": "prev_close",
+        "risk_inputs": {
+            "liquidity_score": "unknown (None)",
+            "model_disagreement": "computed or None",
+            "data_age_secs": "0 (honest for offline)",
+        },
     }
     daily.to_csv(os.path.join(workdir, "daily.csv"))
     return {"daily": daily, "summary": summary, "system": sx}
@@ -382,6 +450,9 @@ def format_report(result: dict) -> str:
         f"Authority-blocked days: {s['authority_blocks']}/{s['days']}",
         f"Allocator: {s['allocator']}",
         f"Survivor wiring: {s['survivor_wiring']} (blend_alpha={s['blend_alpha']:.2f})",
+        f"Executed at: {s['executed_at']} (no same-day lookahead)",
+        f"Adaptive: probation_obs={s['probation_obs_recorded']}, "
+        f"active_obs={s['active_obs_recorded']}",
         "-" * 64,
         f"Cash baseline: {b['cash']:.2%}",
         f"{b['benchmark_symbol']} buy-and-hold gross/net: "
@@ -408,9 +479,10 @@ def format_report(result: dict) -> str:
         "- Momentum/reversal magnitudes are uncalibrated placeholders.",
         "- Survivor factors are academic LS reference portfolios, not tradeable;",
         "  the 212-predictor battery is an external artifact, not reproduced here.",
-        "- Liquidity, ADV, beta, data age, and disagreement use assumptions.",
+        "- Liquidity, ADV, beta, and data age use assumptions.",
         "- Phase 2 SE path remains disabled pending null-suite pass and owner approval.",
         "- Cost-aware allocator engaged; friction reduction is mechanical, not alpha.",
+        "- Probation and active attribution are separate estimators (explicit transition).",
         "=" * 64,
     ])
     return "\n".join(lines)

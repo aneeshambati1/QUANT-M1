@@ -9,8 +9,11 @@ SAFETY CONTRACT:
   - Prices converted to integer cents internally (matches ledger).
   - Local state updates ONLY from verified broker events (poll_fills).
   - snapshot() is fail-closed: any sync/order-status failure returns None,
-    never a falsely "complete" snapshot. fill()/reject()/timeout() are LOCAL
-    TEST HELPERS (MockVenue parity); the production paper loop polls fills.
+    never a falsely "complete" snapshot. A failed cancel REQUEST is not a
+    sync failure: it emits CANCEL_REJECT, never fabricates CANCELLED, and a
+    later successful broker query is represented truthfully.
+  - fill()/reject()/timeout() are LOCAL TEST HELPERS (MockVenue parity);
+    the production paper loop polls fills.
 
 REQUIREMENTS: pip install alpaca-py
 
@@ -213,16 +216,17 @@ class AlpacaPaperVenue:
     def cancel_ack(self, order_id: str) -> ExecEvent:
         """Cancel via broker; only mark CANCELLED on a verified broker call.
 
-        If the broker cancel call fails, the order stays live and a
-        CANCEL_REJECT is emitted; the venue is marked degraded so the next
-        snapshot fails closed. No local fabrication of a cancelled state.
+        If the broker cancel REQUEST fails, the order stays live and a
+        CANCEL_REJECT is emitted. This is a request failure, not a snapshot
+        sync failure: the venue is NOT marked degraded, and a later successful
+        broker query truthfully reports the order's real state. No local
+        fabrication of a cancelled state ever occurs.
         """
         self._ensure_api()
         o = self.orders[order_id]
         try:
             self._api.cancel_order_by_client_order_id(order_id)
         except Exception:
-            self._sync_ok = False
             return self._emit(order_id, "CANCEL_REJECT", o.cum_qty, o.price)
         if o.status not in {"FILLED", "REJECTED", "EXPIRED"}:
             o.status = "CANCELLED"

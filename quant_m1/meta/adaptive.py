@@ -1,0 +1,110 @@
+"""Compact, bounded, reproducible adaptive family-weight meta system.
+
+Learned parameters: for each (regime, family) an EMA mean of validated
+after-cost advantage, an EMA variance (uncertainty), and an observation count.
+5 regimes x 3 families x 3 scalars = 45 learned parameters. Fixed
+hyperparameters (shrinkage k, tilt cap, beta, EMA lambda, min samples) are not
+learned and are not counted.
+
+Weight rule: softmax over families of [log(prior) + clip(beta * conf, -cap, cap)]
+where conf = shrink(mean, var, n) is a confidence-aware, sample-shrunk estimate.
+Below min samples the tilt is zero (pure pre-registered prior). Updates use
+only validated, finite observations from completed horizons; the system never
+learns from self-confidence, unverified fills, or future information.
+
+This module outputs family selection weights only. It cannot grant model
+allocation authority (contribution trackers still gate) and cannot modify the
+Risk Kernel or any hard limit.
+"""
+from __future__ import annotations
+
+import math
+from dataclasses import dataclass, field
+
+REGIMES = ("calm", "elevated", "risk_off", "crisis", "unknown")
+FAMILIES = ("momentum", "reversal", "carry")
+
+PRIOR = {
+    "calm":     {"momentum": 0.50, "reversal": 0.20, "carry": 0.30},
+    "elevated": {"momentum": 0.35, "reversal": 0.25, "carry": 0.40},
+    "risk_off": {"momentum": 0.20, "reversal": 0.20, "carry": 0.60},
+    "crisis":   {"momentum": 0.10, "reversal": 0.10, "carry": 0.80},
+    "unknown":  {"momentum": 1 / 3, "reversal": 1 / 3, "carry": 1 / 3},
+}
+
+@dataclass
+class AdaptiveFamilyWeights:
+    ema_lambda: float = 0.10
+    shrink_k: float = 20.0
+    beta: float = 2.0
+    tilt_cap: float = 1.0
+    min_samples: int = 10
+    var_floor: float = 1e-8
+    _mean: dict = field(default_factory=dict)
+    _var: dict = field(default_factory=dict)
+    _n: dict = field(default_factory=dict)
+
+    def __post_init__(self):
+        if not (0.0 < self.ema_lambda <= 1.0):
+            raise ValueError("ema_lambda must be in (0, 1]")
+        if self.shrink_k <= 0 or self.beta < 0 or self.tilt_cap < 0:
+            raise ValueError("invalid hyperparameters")
+        if self.min_samples < 1:
+            raise ValueError("min_samples must be >= 1")
+        for r in REGIMES:
+            for f in FAMILIES:
+                self._mean[(r, f)] = 0.0
+                self._var[(r, f)] = 1.0
+                self._n[(r, f)] = 0
+
+    def parameter_count(self) -> int:
+        return len(self._mean) + len(self._var) + len(self._n)  # 45
+
+    def update_from_observation(self, regime: str, family: str, value: float) -> bool:
+        if regime not in REGIMES or family not in FAMILIES:
+            return False
+        if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value):
+            return False
+        key = (regime, family)
+        lam = self.ema_lambda
+        prev = self._mean[key]
+        self._mean[key] = (1.0 - lam) * prev + lam * float(value)
+        resid = float(value) - prev
+        self._var[key] = max(self.var_floor, (1.0 - lam) * self._var[key] + lam * resid * resid)
+        self._n[key] += 1
+        return True
+
+    def _conf(self, regime: str, family: str) -> float:
+        key = (regime, family)
+        n = self._n[key]
+        if n < self.min_samples:
+            return 0.0
+        shrink = n / (n + self.shrink_k)
+        std = math.sqrt(self._var[key] + self.var_floor)
+        return shrink * self._mean[key] / std
+
+    def family_weights(self, regime: str) -> dict:
+        r = regime if regime in REGIMES else "unknown"
+        prior = PRIOR[r]
+        logits = {}
+        for f in FAMILIES:
+            tilt = max(-self.tilt_cap, min(self.tilt_cap, self.beta * self._conf(r, f)))
+            logits[f] = math.log(max(prior[f], 1e-12)) + tilt
+        m = max(logits.values())
+        exps = {f: math.exp(logits[f] - m) for f in FAMILIES}
+        tot = sum(exps.values())
+        return {f: exps[f] / tot for f in FAMILIES}
+
+    def snapshot(self) -> dict:
+        return {
+            "parameter_count": self.parameter_count(),
+            "regimes": list(REGIMES),
+            "families": list(FAMILIES),
+            "state": {
+                f"{r}:{f}": {"mean": self._mean[(r, f)], "var": self._var[(r, f)],
+                             "n": self._n[(r, f)]}
+                for r in REGIMES for f in FAMILIES
+            },
+            "grants_authority": False,
+            "modifies_risk_kernel": False,
+        }

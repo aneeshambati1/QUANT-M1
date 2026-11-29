@@ -7,6 +7,10 @@ SAFETY CONTRACT:
     NEVER stored in code, config, or logs.
   - The Risk Kernel retains FINAL VETO. This adapter is a dumb executor.
   - Prices converted to integer cents internally (matches ledger).
+  - Local state updates ONLY from verified broker events (poll_fills).
+  - snapshot() is fail-closed: any sync/order-status failure returns None,
+    never a falsely "complete" snapshot. fill()/reject()/timeout() are LOCAL
+    TEST HELPERS (MockVenue parity); the production paper loop polls fills.
 
 REQUIREMENTS: pip install alpaca-py
 
@@ -17,13 +21,11 @@ ENVIRONMENT (Colab Secrets or shell):
 from __future__ import annotations
 
 import os
-import time
 from dataclasses import dataclass, field
 from typing import Optional
 
 from ..core import Money, Shares, ceil_bps
 from ..venue import ExecEvent, VenueOrder
-
 
 def _require_paper_env() -> tuple[str, str]:
     key = os.environ.get("ALPACA_API_KEY", "")
@@ -34,7 +36,6 @@ def _require_paper_env() -> tuple[str, str]:
             "Use Colab Secrets. NEVER commit keys to code."
         )
     return key, secret
-
 
 @dataclass
 class AlpacaPaperVenue:
@@ -49,6 +50,8 @@ class AlpacaPaperVenue:
     _seq: int = 0
     _api: object = field(default=None, repr=False)
     _initialized: bool = False
+    # Fail-closed completeness flag for the CURRENT snapshot attempt.
+    _sync_ok: bool = True
 
     def _ensure_api(self) -> None:
         if self._initialized:
@@ -68,13 +71,14 @@ class AlpacaPaperVenue:
         self._ensure_api()
         try:
             positions = self._api.get_all_positions()
-            self.positions = {}
+            rebuilt: dict[str, Shares] = {}
             for p in positions:
                 qty = int(float(p.qty))
                 if qty != 0:
-                    self.positions[p.symbol] = qty
+                    rebuilt[p.symbol] = qty
+            self.positions = rebuilt
         except Exception:
-            pass
+            self._sync_ok = False
 
     def _sync_cash(self) -> None:
         self._ensure_api()
@@ -82,7 +86,7 @@ class AlpacaPaperVenue:
             account = self._api.get_account()
             self.cash = int(round(float(account.cash) * 100))
         except Exception:
-            pass
+            self._sync_ok = False
 
     def _next_eid(self) -> str:
         self._eid += 1
@@ -137,7 +141,11 @@ class AlpacaPaperVenue:
         self._emit(order_id, "ACK", 0, price)
 
     def poll_fills(self) -> list[ExecEvent]:
-        """Check Alpaca for new fills. Call each session step."""
+        """Check Alpaca for new fills. Call each session step.
+
+        Only verified broker status changes produce events. Any fetch failure
+        marks the venue degraded so the next snapshot fails closed.
+        """
         self._ensure_api()
         events = []
         try:
@@ -147,6 +155,7 @@ class AlpacaPaperVenue:
                 try:
                     ao = self._api.get_order_by_client_order_id(oid)
                 except Exception:
+                    self._sync_ok = False
                     continue
                 filled_qty = int(float(ao.filled_qty or 0))
                 if filled_qty > vo.cum_qty:
@@ -173,11 +182,16 @@ class AlpacaPaperVenue:
                     events.append(self._emit(oid, "TIMEOUT", vo.cum_qty, vo.price))
         except Exception:
             self.present = False
+            self._sync_ok = False
         return events
 
     def fill(self, order_id: str, q: Shares, price: Money | None = None,
              dup: bool = False, stale_cum: int | None = None) -> ExecEvent:
-        """Local fill for testing. Real fills come from poll_fills()."""
+        """LOCAL TEST HELPER ONLY. Real fills come from poll_fills().
+
+        The production paper loop never calls this on a broker venue; it is
+        retained for deterministic unit tests and MockVenue parity.
+        """
         o = self.orders[order_id]
         px = o.price if price is None else price
         if q <= 0 or px <= 0 or o.status in {"CANCELLED", "REJECTED"} or o.cum_qty + q > o.qty:
@@ -197,12 +211,19 @@ class AlpacaPaperVenue:
         return ev
 
     def cancel_ack(self, order_id: str) -> ExecEvent:
+        """Cancel via broker; only mark CANCELLED on a verified broker call.
+
+        If the broker cancel call fails, the order stays live and a
+        CANCEL_REJECT is emitted; the venue is marked degraded so the next
+        snapshot fails closed. No local fabrication of a cancelled state.
+        """
         self._ensure_api()
         o = self.orders[order_id]
         try:
             self._api.cancel_order_by_client_order_id(order_id)
         except Exception:
-            pass
+            self._sync_ok = False
+            return self._emit(order_id, "CANCEL_REJECT", o.cum_qty, o.price)
         if o.status not in {"FILLED", "REJECTED", "EXPIRED"}:
             o.status = "CANCELLED"
         return self._emit(order_id, "CANCEL_ACK", o.cum_qty, o.price)
@@ -212,6 +233,7 @@ class AlpacaPaperVenue:
         return self._emit(order_id, "CANCEL_REJECT", o.cum_qty, o.price)
 
     def reject(self, order_id: str) -> ExecEvent:
+        """LOCAL TEST HELPER. Production rejects arrive via poll_fills()."""
         o = self.orders[order_id]
         if o.cum_qty:
             raise ValueError("cannot reject an already-filled order")
@@ -219,14 +241,22 @@ class AlpacaPaperVenue:
         return self._emit(order_id, "REJECT", 0, o.price)
 
     def timeout(self, order_id: str) -> ExecEvent:
+        """LOCAL TEST HELPER. Production timeouts arrive via poll_fills()."""
         o = self.orders[order_id]
         if o.status not in {"FILLED", "CANCELLED", "REJECTED"}:
             o.status = "UNKNOWN"
         return self._emit(order_id, "TIMEOUT", o.cum_qty, o.price)
 
     def snapshot(self) -> dict | None:
+        """Authoritative broker snapshot, or None on ANY sync failure.
+
+        complete=True is returned only when account/position sync and every
+        non-terminal order status fetch succeeded in THIS attempt. A failed
+        or partial sync never reports complete (fail-closed).
+        """
         if not self.present or not self.snapshot_available:
             return None
+        self._sync_ok = True
         try:
             self._sync_positions()
             self._sync_cash()
@@ -244,9 +274,11 @@ class AlpacaPaperVenue:
                     elif st == "expired": vo.status = "EXPIRED"
                     elif st == "partially_filled": vo.status, vo.cum_qty = "PARTIALLY_FILLED", fq
                 except Exception:
-                    pass
+                    self._sync_ok = False
         except Exception:
             self.present = False
+            return None
+        if not self._sync_ok:
             return None
         return {
             "complete": True, "cash_is_t0": True,

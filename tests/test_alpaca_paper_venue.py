@@ -48,6 +48,9 @@ def venue():
     v = AlpacaPaperVenue()
     v._initialized = True
     v._api = MagicMock()
+    # Healthy broker defaults so a clean snapshot is genuinely complete.
+    v._api.get_all_positions.return_value = []
+    v._api.get_account.return_value = types.SimpleNamespace(cash="0")
     return v
 
 def test_missing_env_raises():
@@ -158,3 +161,34 @@ def test_insufficient_power_rejects(venue):
     venue._api.submit_order.side_effect = Exception("insufficient buying power")
     venue.send("O1", "SPY", "BUY", 10, 500_00)
     assert venue.orders["O1"].status == "REJECTED"
+
+# ---- New fail-closed lifecycle tests (Mission 02, Finding E) ----
+
+def test_snapshot_none_when_position_sync_fails(venue):
+    venue._api.get_all_positions.side_effect = RuntimeError("api down")
+    assert venue.snapshot() is None
+
+def test_snapshot_none_when_cash_sync_fails(venue):
+    venue._api.get_account.side_effect = RuntimeError("api down")
+    assert venue.snapshot() is None
+
+def test_snapshot_none_when_order_status_fetch_fails(venue):
+    venue.send("O1", "SPY", "BUY", 10, 500_00)
+    venue._api.get_order_by_client_order_id.side_effect = RuntimeError("api down")
+    assert venue.snapshot() is None
+
+def test_snapshot_recovers_after_transient_failure(venue):
+    venue._api.get_account.side_effect = RuntimeError("api down")
+    assert venue.snapshot() is None
+    venue._api.get_account.side_effect = None
+    venue._api.get_account.return_value = types.SimpleNamespace(cash="0")
+    s = venue.snapshot()
+    assert s is not None and s["complete"] is True
+
+def test_cancel_ack_failure_does_not_fabricate_cancelled(venue):
+    venue.send("O1", "SPY", "BUY", 10, 500_00)
+    venue._api.cancel_order_by_client_order_id.side_effect = RuntimeError("api down")
+    ev = venue.cancel_ack("O1")
+    assert ev.kind == "CANCEL_REJECT"
+    assert venue.orders["O1"].status != "CANCELLED"
+    assert venue.snapshot() is None

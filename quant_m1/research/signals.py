@@ -6,17 +6,20 @@ executed at session i using information through i-1 must pass ``as_of=i-1``.
 
 This module validates the supplied panel structure and cutoff. It does not
 claim that a back-adjusted or otherwise non-point-in-time panel is PIT data.
+
 RESEARCH ONLY. No order routing and no alpha claim.
 """
 from __future__ import annotations
-
-import math
 
 import numpy as np
 import pandas as pd
 
 
-def _validated_cutoff(close: pd.DataFrame, i: int, as_of: int | None) -> int:
+def _validated_cutoff(
+    close: pd.DataFrame,
+    i: int,
+    as_of: int | None,
+) -> int:
     if not isinstance(close, pd.DataFrame):
         raise TypeError("close must be a pandas DataFrame")
     if close.empty or len(close.columns) == 0:
@@ -82,14 +85,21 @@ def rank_signal(
         raise ValueError("contrarian must be bool")
 
     n = len(close.columns)
-    if cutoff < lookback:
+
+    # Preserve the legacy warm-up boundary:
+    # a signal is not available until cutoff is strictly greater than lookback.
+    if cutoff <= lookback:
         return np.zeros(n, dtype=float)
 
     current = close.iloc[cutoff]
     previous = close.iloc[cutoff - lookback]
 
-    current_values = pd.to_numeric(current, errors="coerce").to_numpy(dtype=float)
-    previous_values = pd.to_numeric(previous, errors="coerce").to_numpy(dtype=float)
+    current_values = pd.to_numeric(
+        current, errors="coerce"
+    ).to_numpy(dtype=float)
+    previous_values = pd.to_numeric(
+        previous, errors="coerce"
+    ).to_numpy(dtype=float)
 
     if (
         not np.all(np.isfinite(current_values))
@@ -99,7 +109,10 @@ def rank_signal(
     ):
         return np.zeros(n, dtype=float)
 
-    returns = pd.Series(current_values / previous_values - 1.0, index=close.columns)
+    returns = pd.Series(
+        current_values / previous_values - 1.0,
+        index=close.columns,
+    )
     if not np.all(np.isfinite(returns.to_numpy(dtype=float))):
         return np.zeros(n, dtype=float)
 
@@ -127,7 +140,9 @@ def momentum_signal(
     *,
     as_of: int | None = None,
 ) -> np.ndarray:
-    return rank_signal(close, i, lookback, False, as_of=as_of)
+    return rank_signal(
+        close, i, lookback, False, as_of=as_of
+    )
 
 
 def reversal_signal(
@@ -137,4 +152,6 @@ def reversal_signal(
     *,
     as_of: int | None = None,
 ) -> np.ndarray:
-    return rank_signal(close, i, lookback, True, as_of=as_of)
+    return rank_signal(
+        close, i, lookback, True, as_of=as_of
+    )

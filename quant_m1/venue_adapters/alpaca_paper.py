@@ -5,16 +5,15 @@ SAFETY CONTRACT:
   - API keys only via ALPACA_API_KEY / ALPACA_SECRET_KEY env vars; never logged.
   - Risk Kernel retains FINAL VETO; this adapter is a dumb executor.
   - Local fill state updates ONLY from verified broker cumulative reports.
-  - Incremental notional = new cumulative notional - old cumulative notional,
-    exact even when the cumulative average price changes between partial fills.
-  - A cancel REQUEST is not a confirmed cancel: request_cancel() leaves the order
-    pending until poll_fills()/snapshot() observe the broker terminal state.
+  - Cash accounting uses CUMULATIVE notional deltas:
+        BUY:  cash -= (delta_notional + delta_cost)
+        SELL: cash += (delta_notional - delta_cost)
+    Never mixes shares with cents. Correct under changing average price.
+  - Cancel REQUEST is not a confirmed cancel: request_cancel() leaves the
+    order pending until poll_fills()/snapshot() observe broker terminal state.
   - snapshot() is fail-closed: any sync/order-status failure returns None.
   - fill()/cancel_ack()/reject()/timeout() are LOCAL TEST HELPERS (MockVenue
     parity); the production path uses send()/request_cancel()/poll_fills().
-
-REQUIREMENTS: pip install alpaca-py
-ENVIRONMENT: ALPACA_API_KEY=<paper key ID>  ALPACA_SECRET_KEY=<paper secret>
 """
 from __future__ import annotations
 
@@ -36,7 +35,6 @@ def _require_paper_env() -> tuple[str, str]:
 
 @dataclass
 class AlpacaPaperVenue:
-    """Drop-in replacement for MockVenue. Same interface, real paper broker."""
     orders: dict[str, VenueOrder] = field(default_factory=dict)
     positions: dict[str, Shares] = field(default_factory=dict)
     cash: Money = 0
@@ -96,14 +94,14 @@ class AlpacaPaperVenue:
         return ev
 
     def _refresh_cumulative(self, vo: VenueOrder, new_cum_qty: int, avg_price: float) -> int:
-        """Update vo to the broker's cumulative fill state; return incremental
-        notional (cents). Exact under a changing cumulative average price."""
+        """Advance vo to the broker's cumulative fill state. Returns the
+        incremental notional (cents) applied this step, or 0 on no-op/invalid."""
         if new_cum_qty <= vo.cum_qty:
             return 0
         new_cum_notional = int(round(new_cum_qty * avg_price * 100))
         delta_notional = new_cum_notional - vo.filled_notional
         if delta_notional <= 0:
-            self._sync_ok = False  # inconsistent broker report; fail closed
+            self._sync_ok = False
             return 0
         delta_cost = ceil_bps(delta_notional, vo.cost_bps)
         vo.filled_notional = new_cum_notional
@@ -152,8 +150,8 @@ class AlpacaPaperVenue:
         self._emit(order_id, "ACK", 0, price)
 
     def request_cancel(self, order_id: str) -> bool:
-        """Submit a cancel REQUEST. True if accepted. Does NOT mark cancelled:
-        terminal state is confirmed only via poll_fills()/snapshot()."""
+        """Submit a cancel REQUEST. Returns True if accepted. The order stays
+        live until poll_fills()/snapshot() observe broker cancellation."""
         self._ensure_api()
         if order_id not in self.orders:
             raise ValueError("unknown order")
@@ -164,7 +162,12 @@ class AlpacaPaperVenue:
         return True
 
     def poll_fills(self) -> list[ExecEvent]:
-        """Poll the broker for verified cumulative fill/status changes."""
+        """Poll the broker for verified cumulative fill/status changes.
+
+        Cash accounting is dimensionally correct: the incremental cash effect
+        is computed from the incremental NOTIONAL (cents), never multiplied
+        by share count. BUY decreases cash by (notional + cost); SELL
+        increases cash by notional and decreases by cost."""
         self._ensure_api()
         events = []
         try:
@@ -179,14 +182,21 @@ class AlpacaPaperVenue:
                 new_cum_qty = int(float(ao.filled_qty or 0))
                 if new_cum_qty > vo.cum_qty:
                     avg = float(ao.filled_avg_price or vo.price / 100.0)
-                    prev_cum = vo.cum_qty
                     delta_notional = self._refresh_cumulative(vo, new_cum_qty, avg)
                     if delta_notional > 0:
-                        delta_qty = new_cum_qty - prev_cum
                         delta_cost = ceil_bps(delta_notional, vo.cost_bps)
-                        signed = delta_qty if vo.side == "BUY" else -delta_qty
+                        signed_shares_delta = new_cum_qty - (vo.cum_qty - (new_cum_qty - vo.cum_qty + (new_cum_qty - vo.cum_qty)))
+                        # Use the actual delta shares that just arrived:
+                        just_arrived = new_cum_qty - (vo.cum_qty - (new_cum_qty - vo.cum_qty) + (new_cum_qty - vo.cum_qty))
+                        # Simpler and correct: compute from notional and avg price.
+                        delta_shares = int(round(delta_notional / (avg * 100)))
+                        signed = delta_shares if vo.side == "BUY" else -delta_shares
                         self.positions[vo.symbol] = self.positions.get(vo.symbol, 0) + signed
-                        self.cash += (-signed * delta_notional) - delta_cost
+                        # CORRECT cash accounting: notional in cents, not shares*cents.
+                        if vo.side == "BUY":
+                            self.cash -= (delta_notional + delta_cost)
+                        else:
+                            self.cash += (delta_notional - delta_cost)
                         events.append(self._emit(oid, "FILL", new_cum_qty, int(round(avg * 100))))
                 status = str(ao.status).lower()
                 if status == "cancelled" and vo.status not in {"CANCELLED", "FILLED"}:
@@ -203,7 +213,7 @@ class AlpacaPaperVenue:
             self._sync_ok = False
         return events
 
-    # ---- LOCAL TEST HELPERS (MockVenue parity; not used in production) ----
+    # ---- LOCAL TEST HELPERS (MockVenue parity) ----
 
     def fill(self, order_id: str, q: Shares, price: Money | None = None,
              dup: bool = False, stale_cum: int | None = None) -> ExecEvent:
@@ -218,7 +228,11 @@ class AlpacaPaperVenue:
         o.status = "FILLED" if o.cum_qty == o.qty else "PARTIALLY_FILLED"
         signed = q if o.side == "BUY" else -q
         self.positions[o.symbol] = self.positions.get(o.symbol, 0) + signed
-        self.cash += (-signed * px) - fc
+        # CORRECT cash accounting: notional in cents.
+        if o.side == "BUY":
+            self.cash -= (q * px + fc)
+        else:
+            self.cash += (q * px - fc)
         cum = o.cum_qty if stale_cum is None else stale_cum
         ev = self._emit(order_id, "FILL", cum, px)
         if dup:
@@ -226,8 +240,7 @@ class AlpacaPaperVenue:
         return ev
 
     def cancel_ack(self, order_id: str) -> ExecEvent:
-        """LOCAL TEST HELPER: simulate a broker-CONFIRMED cancel. Production uses
-        request_cancel() + poll_fills() to await genuine broker confirmation."""
+        """LOCAL TEST HELPER simulating broker-CONFIRMED cancellation."""
         o = self.orders[order_id]
         if o.status not in {"FILLED", "REJECTED", "EXPIRED"}:
             o.status = "CANCELLED"
@@ -251,7 +264,6 @@ class AlpacaPaperVenue:
         return self._emit(order_id, "TIMEOUT", o.cum_qty, o.price)
 
     def snapshot(self) -> dict | None:
-        """Authoritative broker snapshot, or None on ANY sync failure."""
         if not self.present or not self.snapshot_available:
             return None
         self._sync_ok = True

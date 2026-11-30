@@ -15,6 +15,8 @@ Steps (G4):
   7. Combined transition plan (sells then buys; netted per asset).
   8. Hysteresis: skip rotation for trivial utility differences.
   9. Settlement-aware: sale proceeds are unsettled; buys use settled cash only.
+ 10. Explicit 4-leg switching toll (sell Core, buy sleeve, sell sleeve, re-buy
+     Core) as a conservative net-edge hurdle; overestimates when legs cancel.
 
 Integer cents throughout. Long-only. No leverage. Grants no authority.
 """
@@ -26,16 +28,13 @@ from typing import Mapping, Optional, Sequence
 
 from .reserve import CashBuckets, ReservePolicy, buy_affordable
 
-
 def _is_int(value: object) -> bool:
     return isinstance(value, int) and not isinstance(value, bool)
-
 
 def _nonneg_int(value: object, name: str) -> int:
     if not _is_int(value) or value < 0:
         raise ValueError(f"{name} must be a nonnegative integer (cents)")
     return value
-
 
 @dataclass(frozen=True)
 class CoreHolding:
@@ -61,7 +60,6 @@ class CoreHolding:
             raise ValueError("retention_utility must be finite")
         _nonneg_int(self.trim_cost_bps, "trim_cost_bps")
 
-
 @dataclass(frozen=True)
 class RotationConfig:
     hysteresis_cents: int = 0
@@ -74,12 +72,10 @@ class RotationConfig:
         if not isinstance(self.allow_bridge, bool):
             raise ValueError("allow_bridge must be bool")
 
-
 @dataclass(frozen=True)
 class TrimOrder:
     symbol: str
     sell_cents: int
-
 
 @dataclass(frozen=True)
 class RotationPlan:
@@ -90,6 +86,7 @@ class RotationPlan:
     trims: tuple[TrimOrder, ...]
     tactical_buy_cents: int
     skipped_reason: Optional[str]
+    four_leg_cost_cents: int = 0
     grants_authority: bool = False
 
     def as_dict(self) -> dict:
@@ -101,9 +98,20 @@ class RotationPlan:
             "trims": [{"symbol": t.symbol, "sell_cents": t.sell_cents} for t in self.trims],
             "tactical_buy_cents": self.tactical_buy_cents,
             "skipped_reason": self.skipped_reason,
+            "four_leg_cost_cents": self.four_leg_cost_cents,
             "grants_authority": False,
         }
 
+def four_leg_cost_cents(request_cents: int, cost_bps_per_leg: int) -> int:
+    """Conservative 4-leg switching toll: 4 * request * cost_bps / 10000.
+
+    Overestimates cost when netting cancels legs; that is conservative. It does
+    not model re-entry gap risk, which the caller must add separately.
+    """
+    req = _nonneg_int(request_cents, "request_cents")
+    if not _is_int(cost_bps_per_leg) or cost_bps_per_leg < 0:
+        raise ValueError("cost_bps_per_leg must be a nonnegative integer")
+    return (4 * req * cost_bps_per_leg) // 10_000
 
 def rank_for_trimming(holdings: Sequence[CoreHolding]) -> list[CoreHolding]:
     """Lowest retention utility first; tie-break by higher trim cost last.
@@ -115,7 +123,6 @@ def rank_for_trimming(holdings: Sequence[CoreHolding]) -> list[CoreHolding]:
         key=lambda h: (h.retention_utility, -h.trim_cost_bps, h.symbol),
     )
 
-
 def plan_rotation(
     requested_tactical_cents: int,
     buckets: CashBuckets,
@@ -124,10 +131,12 @@ def plan_rotation(
     *,
     config: Optional[RotationConfig] = None,
     expected_utility_gain_cents: int = 0,
+    cost_bps_per_leg: int = 10,
 ) -> RotationPlan:
     """Compute a settlement-aware rotation plan. Fail-closed, no authority.
 
     - Hysteresis: if expected_utility_gain_cents <= hysteresis_cents, skip.
+    - 4-leg net-edge hurdle: gain must exceed the switching toll + hysteresis.
     - Free settled cash used first; bridge only if enabled AND allowed.
     - Remaining need funded by trimming lowest-retention Core holdings.
     - Sale proceeds are UNSETTLED (T+1); the tactical buy can only use settled
@@ -143,12 +152,18 @@ def plan_rotation(
     if not isinstance(policy, ReservePolicy):
         raise ValueError("policy must be ReservePolicy")
 
+    toll = four_leg_cost_cents(request, cost_bps_per_leg)
+
     if request == 0:
-        return RotationPlan(0, buckets.cash_free, 0, 0, (), 0, "zero_request")
+        return RotationPlan(0, buckets.cash_free, 0, 0, (), 0, "zero_request", toll)
 
     if gain <= cfg.hysteresis_cents:
         return RotationPlan(request, buckets.cash_free, 0, 0, (), 0,
-                            "hysteresis_skip")
+                            "hysteresis_skip", toll)
+
+    if gain <= toll + cfg.hysteresis_cents:
+        return RotationPlan(request, buckets.cash_free, 0, 0, (), 0,
+                            "four_leg_hurdle", toll)
 
     free = buckets.cash_free
     bridge_available = buckets.reserve_bridge if (policy.bridge_enabled and cfg.allow_bridge) else 0
@@ -166,7 +181,7 @@ def plan_rotation(
         remaining = request - free_used
         bridge_used = min(bridge_available, remaining)
         buy = free_used + bridge_used
-        return RotationPlan(request, free, bridge_used, 0, (), buy, None)
+        return RotationPlan(request, free, bridge_used, 0, (), buy, None, toll)
 
     # Not fully fundable now -> must trim Core. Proceeds settle T+1, so the
     # buy is deferred (tactical_buy_cents reflects only settled-now portion).
@@ -192,11 +207,10 @@ def plan_rotation(
     # under-fundable even after settlement. Report it honestly.
     if remaining_need > 0:
         return RotationPlan(request, free, bridge_used, core_liq, tuple(trims),
-                            buy_now, "insufficient_core_to_fund")
+                            buy_now, "insufficient_core_to_fund", toll)
 
     return RotationPlan(request, free, bridge_used, core_liq, tuple(trims),
-                        buy_now, None)
-
+                        buy_now, None, toll)
 
 def apply_settled_proceeds(
     buckets: CashBuckets, settled_amount: int, policy: ReservePolicy

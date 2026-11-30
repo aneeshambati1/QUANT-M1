@@ -18,14 +18,24 @@ SESSIONS = [d.date().isoformat() for d in
             CAL.sessions_in_range("2026-09-01", "2026-11-27")]
 
 
+def _session_close_utc(date_str):
+    return CAL.session_close(pd.Timestamp(date_str)).tz_convert("UTC")
+
+
 def _row(date_str, close=100.0, volume=1_000_000.0, known_at=None):
-    """Vendor-style bar: stamped midnight exchange-local (Alpaca convention)."""
+    """Vendor-style bar stamped midnight exchange-local (Alpaca convention).
+
+    Default known_at = session close + 5 minutes, so the bar is genuinely
+    available shortly after its session closes (not a full day later).
+    """
     ts = pd.Timestamp(date_str).tz_localize("America/New_York")
     o = close * 1.001
     h, l = max(o, close) * 1.01, min(o, close) * 0.99
+    if known_at is None:
+        known_at = (_session_close_utc(date_str)
+                    + pd.Timedelta(minutes=5)).isoformat()
     return {"ts": ts.isoformat(), "open": o, "high": h, "low": l,
-            "close": close, "volume": volume,
-            "known_at": known_at or (ts + pd.Timedelta(hours=24)).isoformat()}
+            "close": close, "volume": volume, "known_at": known_at}
 
 
 def _bars(dates=None, **kw):
@@ -73,14 +83,12 @@ class TestBoundaryFailClosed:
 
 class TestSessionCloseTiming:
     def test_early_close_session_used(self):
-        # 2026-11-27 is the NYSE half day: 13:00 ET = 18:00 UTC (EST).
         m = measure_risk_inputs(_bars(), "SPY", _after_close("2026-11-27"))
         assert m.measurement_valid is True
         assert m.window_end_session == "2026-11-27"
         assert m.window_end_close_ts == "2026-11-27T18:00:00Z"
 
     def test_dst_transition_handled(self):
-        # 2026-10-30 is EDT: 16:00 ET = 20:00 UTC (not 21:00).
         m = measure_risk_inputs(_bars(), "SPY", _after_close("2026-10-30"))
         assert m.window_end_session == "2026-10-30"
         assert m.window_end_close_ts == "2026-10-30T20:00:00Z"
@@ -91,7 +99,7 @@ class TestSessionCloseTiming:
 
     def test_data_age_measured_from_close_not_vendor_stamp(self):
         m = measure_risk_inputs(_bars(), "SPY", _after_close("2026-11-27", 60))
-        assert m.data_age_secs == 3600  # 1h after the 18:00Z early close
+        assert m.data_age_secs == 3600
 
     def test_vendor_timestamp_preserved(self):
         m = measure_risk_inputs(_bars(), "SPY", _after_close("2026-11-27"))
@@ -100,7 +108,6 @@ class TestSessionCloseTiming:
         assert m.provenance["latest_session_close_ts"] == "2026-11-27T18:00:00Z"
 
     def test_unclosed_session_excluded(self):
-        # 17:00Z on an 18:00Z early close: session not yet closed.
         cut = "2026-11-27T17:00:00+00:00"
         m = measure_risk_inputs(_bars(), "SPY", cut)
         assert m.window_end_session == "2026-11-25"
@@ -120,11 +127,9 @@ class TestLagBasis:
         assert m.provenance["field_labels"]["ingestion_lag_secs"] == "NOT_OBSERVED"
 
     def test_observed_receipt_lag_measured(self):
-        dates = SESSIONS
         rows = []
-        for d in dates:
-            close = CAL.session_close(pd.Timestamp(d))
-            receipt = (close + pd.Timedelta(minutes=10)).tz_convert("UTC").isoformat()
+        for d in SESSIONS:
+            receipt = (_session_close_utc(d) + pd.Timedelta(minutes=10)).isoformat()
             rows.append(_row(d, known_at=receipt))
         bars = bars_from_rows("SPY", rows, source="alpaca", vintage_id="v1")
         m = measure_risk_inputs(bars, "SPY", _after_close("2026-11-27"),

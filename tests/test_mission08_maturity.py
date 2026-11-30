@@ -18,7 +18,6 @@ from scripts import run_simulation as rs
 
 MARKS = {"A": 10_000, "B": 10_000, "C": 10_000}
 
-
 def _state(as_of="2026-11-26T21:00:00+00:00"):
     return MarketState(
         as_of=as_of,
@@ -30,7 +29,6 @@ def _state(as_of="2026-11-26T21:00:00+00:00"):
         n_assets=3,
     )
 
-
 def _active():
     tracker = ContributionTracker(
         half_life_obs=5.0, probation_obs=20, prior_std=0.001
@@ -39,7 +37,6 @@ def _active():
         tracker.update(0.01)
     return tracker
 
-
 def _forecasts():
     return {
         "expected_returns": np.array([0.06, 0.04, 0.02]),
@@ -47,7 +44,6 @@ def _forecasts():
         "horizon_days": 1,
         "risk_aversion": 4.0,
     }
-
 
 def _panel(n=90, seed=5):
     rng = np.random.default_rng(seed)
@@ -58,9 +54,7 @@ def _panel(n=90, seed=5):
     )
     return pd.DataFrame(px, index=idx, columns=syms)
 
-
 # --- queue lifecycle -------------------------------------------------------
-
 
 def _pending(queue, obs_id="o1", fill=101, horizon=1):
     return queue.record_pending(
@@ -76,14 +70,12 @@ def _pending(queue, obs_id="o1", fill=101, horizon=1):
         entry_marks={"A": 10_000},
     )
 
-
 def test_outcome_does_not_mature_before_horizon():
     queue = MaturityQueue()
     assert _pending(queue) is True
     assert queue.mature(101, {"A": 11_000}) == []
     assert queue.pending_count() == 1
     assert queue.matured_count() == 0
-
 
 def test_outcome_matures_once_only():
     queue = MaturityQueue()
@@ -95,7 +87,6 @@ def test_outcome_matures_once_only():
     assert queue.mature(103, {"A": 12_000}) == []
     assert queue.matured_count() == 1
 
-
 def test_missing_exit_mark_keeps_record_pending():
     queue = MaturityQueue()
     _pending(queue)
@@ -104,12 +95,10 @@ def test_missing_exit_mark_keeps_record_pending():
     assert queue.get("o1")["limitation"]
     assert len(queue.mature(102, {"A": 11_000})) == 1
 
-
 def test_duplicate_observation_id_rejected():
     queue = MaturityQueue()
     assert _pending(queue) is True
     assert _pending(queue) is False
-
 
 def test_receivables_are_valued_in_paired_books():
     book = {
@@ -118,7 +107,6 @@ def test_receivables_are_valued_in_paired_books():
         "receivables": [[102, 5_000]],
     }
     assert book_nav(book, {"A": 10_000}) == 26_000
-
 
 def test_queue_survives_restart(tmp_path):
     path = str(tmp_path / "outcomes.json")
@@ -135,7 +123,6 @@ def test_queue_survives_restart(tmp_path):
     again = MaturityQueue.load(path)
     assert again.matured_count() == 1
     assert again.mature(103, {"A": 12_000}) == []
-
 
 def test_corrupt_record_fails_closed(tmp_path):
     path = tmp_path / "bad.json"
@@ -167,16 +154,13 @@ def test_corrupt_record_fails_closed(tmp_path):
     with pytest.raises(ValueError):
         MaturityQueue.load(str(path))
 
-
 def test_unsupported_schema_rejected(tmp_path):
     path = tmp_path / "schema.json"
     path.write_text(json.dumps({"version": 99, "records": {}}))
     with pytest.raises(ValueError):
         MaturityQueue.load(str(path))
 
-
 # --- paper loop integration ------------------------------------------------
-
 
 def test_queued_session_defers_predictive_credit(tmp_path):
     sx = build(str(tmp_path), cash=2_000_000, positions={}, marks=MARKS)
@@ -196,7 +180,7 @@ def test_queued_session_defers_predictive_credit(tmp_path):
         allocator=solve_allocation,
         outcome_queue=queue,
         outcome_store_path=store,
-        execution_as_of="2026-11-26T21:00:00+00:00",
+        execution_as_of="2026-11-27T21:00:00+00:00",
         execution_price_source="next_session_close_proxy",
     )
 
@@ -206,7 +190,6 @@ def test_queued_session_defers_predictive_credit(tmp_path):
     assert len(report.pending) == 1
     assert queue.pending_count() == 1
     assert report.step.predictive_status == "pending"
-
 
 def test_queued_session_requires_store_path(tmp_path):
     sx = build(str(tmp_path), cash=2_000_000, positions={}, marks=MARKS)
@@ -222,7 +205,6 @@ def test_queued_session_requires_store_path(tmp_path):
             allocator=solve_allocation,
             outcome_queue=MaturityQueue(),
         )
-
 
 def test_matured_outcome_updates_tracker_next_session(tmp_path):
     sx = build(str(tmp_path), cash=2_000_000, positions={}, marks=MARKS)
@@ -261,7 +243,6 @@ def test_matured_outcome_updates_tracker_next_session(tmp_path):
     assert tracker.n == before + 1
     assert "m1" in second.attributed
 
-
 def test_legacy_immediate_callback_still_available(tmp_path):
     sx = build(str(tmp_path), cash=2_000_000, positions={}, marks=MARKS)
     tracker = _active()
@@ -278,7 +259,6 @@ def test_legacy_immediate_callback_still_available(tmp_path):
         attribution=lambda c: {"m1": c},
     )
     assert tracker.n == before + 1
-
 
 def test_execution_timestamp_is_separate_from_cutoff(tmp_path):
     sx = build(str(tmp_path), cash=2_000_000, positions={}, marks=MARKS)
@@ -298,9 +278,7 @@ def test_execution_timestamp_is_separate_from_cutoff(tmp_path):
     assert report.execution_as_of == "2026-11-27T21:00:00+00:00"
     assert report.execution_price_source == "next_session_close_proxy"
 
-
 # --- signal integrity ------------------------------------------------------
-
 
 def test_signal_uses_only_cutoff_information():
     panel = _panel()
@@ -309,28 +287,23 @@ def test_signal_uses_only_cutoff_information():
     altered.iloc[60:] *= 3.0
     assert np.array_equal(base, momentum_signal(altered, 60, 21, as_of=59))
 
-
 def test_signal_rejects_duplicate_timestamps():
     panel = _panel(n=40)
     duplicated = pd.concat([panel.iloc[:20], panel.iloc[:20]])
     with pytest.raises(ValueError):
         momentum_signal(duplicated, 30, 5, as_of=29)
 
-
 def test_signal_rejects_future_cutoff():
     panel = _panel(n=40)
     with pytest.raises(ValueError):
         momentum_signal(panel, 30, 5, as_of=31)
-
 
 def test_signal_preserves_legacy_warmup_boundary():
     panel = _panel(n=40)
     assert np.all(momentum_signal(panel, 21, 21, as_of=21) == 0.0)
     assert np.any(momentum_signal(panel, 22, 21, as_of=22) != 0.0)
 
-
 # --- runner contract -------------------------------------------------------
-
 
 def test_runner_records_no_immediate_predictive_credit(tmp_path):
     result = rs.run_simulation(
@@ -343,7 +316,6 @@ def test_runner_records_no_immediate_predictive_credit(tmp_path):
         assert snapshot["n"] == 0
         assert snapshot["status"] == "probation"
 
-
 def test_runner_daily_rows_carry_honest_timing(tmp_path):
     panel = _panel()
     result = rs.run_simulation(panel, days=8, workdir=str(tmp_path))
@@ -354,7 +326,6 @@ def test_runner_daily_rows_carry_honest_timing(tmp_path):
         exec_pos = panel.index.get_loc(execution_ts)
         assert exec_pos == info_pos + 1
         assert pd.Timestamp(row["execution_as_of"]) == execution_ts
-
 
 def test_runner_persists_outcome_store(tmp_path):
     workdir = str(tmp_path / "persist")

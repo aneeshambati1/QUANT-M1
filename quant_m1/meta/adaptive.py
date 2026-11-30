@@ -13,6 +13,11 @@ rejected. Never learns from self-confidence, unverified fills, or future info.
 Outputs family selection weights only. Cannot grant model allocation authority
 and cannot modify the Risk Kernel. State persists/restores deterministically;
 corrupt or future-dated state is rejected (chronological protection).
+
+Batch 1 (D1.3): the seen-observation identifier set is now persisted so a
+restored system cannot count the same observation twice. Pre-upgrade persisted
+files that lack the identifier set migrate to an empty set; observations made
+before the upgrade cannot be recovered and are documented as a limitation.
 """
 from __future__ import annotations
 
@@ -130,6 +135,7 @@ class AdaptiveFamilyWeights:
             "state": {f"{r}:{f}": {"mean": self._mean[(r, f)], "var": self._var[(r, f)], "n": self._n[(r, f)]}
                       for r in REGIMES for f in FAMILIES},
             "last_update_utc": self._last_update_utc,
+            "seen_observation_count": len(self._seen_obs),
             "grants_authority": False,
             "modifies_risk_kernel": False,
         }
@@ -142,6 +148,7 @@ class AdaptiveFamilyWeights:
             "state": {f"{r}|{f}": [self._mean[(r, f)], self._var[(r, f)], self._n[(r, f)]]
                       for r in REGIMES for f in FAMILIES},
             "last_update_utc": self._last_update_utc,
+            "seen_obs": sorted(self._seen_obs),
         }
         d = os.path.dirname(path) or "."
         os.makedirs(d, exist_ok=True)
@@ -175,6 +182,12 @@ class AdaptiveFamilyWeights:
                 obj._mean[(r, f)] = float(mean)
                 obj._var[(r, f)] = float(var)
                 obj._n[(r, f)] = int(n)
+
+        seen = payload.get("seen_obs", [])
+        if not isinstance(seen, list) or any(not isinstance(x, str) for x in seen):
+            raise ValueError("ADAPTIVE_STATE_INVALID")
+        obj._seen_obs = set(seen)
+
         last = payload.get("last_update_utc")
         if last is not None and as_of is not None:
             try:

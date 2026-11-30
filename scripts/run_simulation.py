@@ -287,11 +287,9 @@ def run_simulation(
     outcome_store_path = os.path.join(workdir, OUTCOME_STORE_NAME)
     outcome_queue = MaturityQueue.load(outcome_store_path)
 
-    # Deterministic adaptive state path. Restored state is chronology-guarded.
     adaptive_state_path = os.path.join(workdir, ADAPTIVE_STATE_NAME)
     adaptive = AdaptiveFamilyWeights.load(adaptive_state_path)
 
-    # Survivor factors are loaded once (monthly data, UTC-normalized).
     survivors = _load_survivors_safe(survivor_path)
     survivor_active = survivors is not None and len(survivors) > 0
 
@@ -305,7 +303,6 @@ def run_simulation(
     matured_total = 0
     adaptive_updates_total = 0
 
-    # Initial decision prices are the previous session's close.
     prev_prices = {
         s: int(round(panel.iloc[start_idx - 1][s] * 100)) for s in symbols
     }
@@ -319,11 +316,8 @@ def run_simulation(
             skipped += 1
             continue
 
-        # This session's close is the simulated execution/mark price.
-        # It must not be used to construct this session's decision.
         prices = {s: int(round(row[s] * 100)) for s in symbols}
 
-        # All returns end at i-1. The slice excludes row i.
         returns = (
             panel.iloc[i - cov_window:i]
             .pct_change(fill_method=None)
@@ -346,8 +340,6 @@ def run_simulation(
             returns.mean(axis=1).std(ddof=1) * math.sqrt(TRADING_DAYS)
         )
 
-        # MarketState.as_of is the information cutoff, not the execution session.
-        # Liquidity, data age, and disagreement are UNMEASURED -> None (unknown).
         market_state = MarketState(
             as_of=information_date.isoformat(),
             avg_corr=avg_corr,
@@ -360,14 +352,10 @@ def run_simulation(
             drawdown_trigger_bps=cfg.mandate.drawdown_trigger_bps,
         )
 
-        # Explicitly pass the last available information row.
         mom_sig = momentum_signal(panel, i, 21, as_of=i - 1)
         rev_sig = reversal_signal(panel, i, 5, as_of=i - 1)
         model_signals = {"momentum_21": mom_sig, "reversal_5": rev_sig}
 
-        # Survivor-aware regime weighting. Only rows STRICTLY BEFORE this
-        # execution session are admissible; falls back to pre-registered
-        # weights when survivor data is absent or too short.
         survivor_rep = None
         if survivor_active:
             avail = _survivors_before(survivors, execution_date)
@@ -380,15 +368,12 @@ def run_simulation(
             market_state, survivor_rep, blend_alpha=blend_alpha
         )
 
-        # Blend in validated adaptive family weights for the prediction regime.
         regime_now = market_state.regime.value
         adaptive_weights = adaptive.family_weights(regime_now)
         combined_weights = _blend_adaptive(
             selector_weights, adaptive_weights, adaptive_blend
         )
 
-        # Carry is not computable from a price-only panel: reported unavailable,
-        # never fabricated.
         available = {"momentum": True, "reversal": True, "carry": False}
         effective_family_weights = renormalize_available(
             combined_weights, available
@@ -444,7 +429,6 @@ def run_simulation(
         report = session_report.step
         matured_total += len(session_report.matured)
 
-        # Persist adaptive state only when validated matured observations moved it.
         if session_report.adaptive_updated:
             adaptive_updates_total += len(session_report.adaptive_updated)
             adaptive.save(adaptive_state_path)
@@ -499,7 +483,6 @@ def run_simulation(
             }
         )
 
-        # Today's close becomes available only to the next iteration.
         prev_prices = prices
 
     daily = pd.DataFrame(rows).set_index("date")

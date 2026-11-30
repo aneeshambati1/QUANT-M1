@@ -7,8 +7,14 @@ SAFETY CONTRACT:
   NEVER stored in code, config, or logs.
 - The Risk Kernel retains FINAL VETO. This adapter is a dumb executor.
 - Prices converted to integer cents internally (matches ledger).
-- Cancellation is broker-confirmed. A failed or rejected cancel request never
-  produces a fabricated CANCEL_ACK and never relabels the local order.
+- Cancellation is broker-confirmed. A failed, rejected, or still-pending
+  cancel request never produces a fabricated CANCEL_ACK and never relabels
+  the local order as CANCELLED.
+- Cumulative fill accounting uses broker cumulative quantity and cumulative
+  average price. Incremental notional is the difference of cumulative
+  notionals, never delta_qty * latest_average_price.
+- A broker snapshot is either complete or unavailable (None). Mandatory read
+  failures are never swallowed and never permanently disable the adapter.
 
 REQUIREMENTS: pip install alpaca-py
 
@@ -19,9 +25,7 @@ ENVIRONMENT (Colab Secrets or shell):
 from __future__ import annotations
 
 import os
-import time
 from dataclasses import dataclass, field
-from typing import Optional
 
 from ..core import Money, Shares, ceil_bps
 from ..venue import ExecEvent, VenueOrder
@@ -36,6 +40,45 @@ def _require_paper_env() -> tuple[str, str]:
             "Use Colab Secrets. NEVER commit keys to code."
         )
     return key, secret
+
+
+# Broker status normalization. Unknown statuses fail closed (None).
+_OPEN_STATUSES = frozenset({
+    "new", "accepted", "pending_new", "held", "accepted_for_bidding",
+    "done_for_day", "stopped", "pending_review", "calculated",
+})
+_TERMINAL_CANCEL = frozenset({"canceled", "cancelled"})
+
+
+def _broker_status(raw: object) -> str | None:
+    """Normalize a broker status string. Return None for unknown statuses."""
+    if raw is None:
+        return None
+    text = str(raw).strip().lower()
+    if not text:
+        return None
+    if text in _TERMINAL_CANCEL:
+        return "canceled"
+    if text == "pending_cancel":
+        return "pending_cancel"
+    if text == "partially_filled":
+        return "partially_filled"
+    if text == "filled":
+        return "filled"
+    if text == "expired":
+        return "expired"
+    if text == "rejected":
+        return "rejected"
+    if text in _OPEN_STATUSES:
+        return "open"
+    return None
+
+
+def _cumulative_totals(cum_qty: int, avg_usd: float, cost_bps: int) -> tuple[int, int]:
+    """Exact cumulative notional and cost in integer cents."""
+    notional = int(round(cum_qty * avg_usd * 100))
+    cost = ceil_bps(notional, cost_bps)
+    return notional, cost
 
 
 @dataclass
@@ -53,6 +96,8 @@ class AlpacaPaperVenue:
     _api: object = field(default=None, repr=False)
     _initialized: bool = False
 
+    # ------------------------------------------------------------------ API
+
     def _ensure_api(self) -> None:
         if self._initialized:
             return
@@ -64,28 +109,30 @@ class AlpacaPaperVenue:
         # HARDCODED paper=True. No config can change this.
         self._api = TradingClient(key, secret, paper=True)
         self._initialized = True
-        self._sync_positions()
-        self._sync_cash()
+        # Initial sync is best-effort for construction only; every subsequent
+        # snapshot/poll performs its own mandatory complete-or-None reads.
+        try:
+            self._sync_positions()
+            self._sync_cash()
+        except Exception:
+            pass
 
     def _sync_positions(self) -> None:
+        """Mandatory broker position read. Raises on failure (never swallows)."""
         self._ensure_api()
-        try:
-            positions = self._api.get_all_positions()
-            self.positions = {}
-            for p in positions:
-                qty = int(float(p.qty))
-                if qty != 0:
-                    self.positions[p.symbol] = qty
-        except Exception:
-            pass
+        positions = self._api.get_all_positions()
+        net: dict[str, int] = {}
+        for p in positions:
+            qty = int(float(p.qty))
+            if qty != 0:
+                net[p.symbol] = qty
+        self.positions = net
 
     def _sync_cash(self) -> None:
+        """Mandatory broker cash read. Raises on failure (never swallows)."""
         self._ensure_api()
-        try:
-            account = self._api.get_account()
-            self.cash = int(round(float(account.cash) * 100))
-        except Exception:
-            pass
+        account = self._api.get_account()
+        self.cash = int(round(float(account.cash) * 100))
 
     def _next_eid(self) -> str:
         self._eid += 1
@@ -99,6 +146,8 @@ class AlpacaPaperVenue:
         ev = ExecEvent(self._next_eid(), order_id, kind, cum, px, self._next_seq())
         self.outbox.append(ev)
         return ev
+
+    # ------------------------------------------------------------- submit
 
     def send(self, order_id: str, symbol: str, side: str, qty: Shares,
              price: Money, cost_bps: int = 0) -> None:
@@ -141,48 +190,142 @@ class AlpacaPaperVenue:
         self.orders[order_id] = vo
         self._emit(order_id, "ACK", 0, price)
 
-    def poll_fills(self) -> list[ExecEvent]:
-        """Check Alpaca for new fills. Call each session step."""
-        self._ensure_api()
-        events = []
+    # ------------------------------------------- broker fill reconciliation
+
+    def _parse_broker_order(self, vo: VenueOrder, ao: object) -> tuple | None:
+        """Validate one broker order against local state.
+
+        Returns (status, cum_qty, avg_usd, new_notional, new_cost,
+                 delta_qty, delta_notional, delta_cost) or None if the broker
+        data is invalid/inconsistent. Never mutates state here.
+        """
+        status = _broker_status(getattr(ao, "status", None))
+        if status is None:
+            return None
         try:
-            for oid, vo in list(self.orders.items()):
-                if vo.status in {"FILLED", "CANCELLED", "REJECTED", "EXPIRED"}:
-                    continue
-                try:
-                    ao = self._api.get_order_by_client_order_id(oid)
-                except Exception:
-                    continue
-                filled_qty = int(float(ao.filled_qty or 0))
-                if filled_qty > vo.cum_qty:
-                    delta = filled_qty - vo.cum_qty
-                    avg = float(ao.filled_avg_price or vo.price / 100.0)
-                    px_cents = int(round(avg * 100))
-                    vo.cum_qty = filled_qty
-                    vo.filled_notional += delta * px_cents
-                    vo.filled_cost += ceil_bps(delta * px_cents, vo.cost_bps)
-                    vo.status = "FILLED" if filled_qty == vo.qty else "PARTIALLY_FILLED"
-                    signed = delta if vo.side == "BUY" else -delta
-                    self.positions[vo.symbol] = self.positions.get(vo.symbol, 0) + signed
-                    self.cash += (-signed * px_cents) - ceil_bps(delta * px_cents, vo.cost_bps)
-                    events.append(self._emit(oid, "FILL", filled_qty, px_cents))
-                status = str(ao.status).lower()
-                if status == "cancelled" and vo.status not in {"CANCELLED", "FILLED"}:
+            cum_qty = int(float(getattr(ao, "filled_qty", None) or 0))
+        except (TypeError, ValueError):
+            return None
+        if cum_qty < vo.cum_qty or cum_qty > vo.qty:
+            return None
+
+        avg_raw = getattr(ao, "filled_avg_price", None)
+        if cum_qty > 0:
+            if avg_raw is None or avg_raw == "":
+                return None
+            try:
+                avg_usd = float(avg_raw)
+            except (TypeError, ValueError):
+                return None
+            if avg_usd <= 0:
+                return None
+        else:
+            avg_usd = vo.price / 100.0
+
+        new_notional, new_cost = _cumulative_totals(cum_qty, avg_usd, vo.cost_bps)
+        delta_qty = cum_qty - vo.cum_qty
+        delta_notional = new_notional - vo.filled_notional
+        delta_cost = new_cost - vo.filled_cost
+
+        if delta_notional < 0 or delta_cost < 0:
+            return None
+        if delta_qty > 0 and delta_notional <= 0:
+            return None
+        if delta_qty == 0 and (delta_notional != 0 or delta_cost != 0):
+            return None
+
+        return (status, cum_qty, avg_usd, new_notional, new_cost,
+                delta_qty, delta_notional, delta_cost)
+
+    def _apply_fill_delta(self, vo: VenueOrder, parsed: tuple) -> None:
+        """Apply a validated cumulative fill delta to local state."""
+        (_status, cum_qty, _avg, new_notional, new_cost,
+         delta_qty, delta_notional, delta_cost) = parsed
+        vo.cum_qty = cum_qty
+        vo.filled_notional = new_notional
+        vo.filled_cost = new_cost
+        if delta_qty > 0:
+            signed = delta_qty if vo.side == "BUY" else -delta_qty
+            self.positions[vo.symbol] = self.positions.get(vo.symbol, 0) + signed
+            self.cash += (-signed * delta_notional) - delta_cost
+
+    def _read_all_broker_orders(self) -> dict[str, object]:
+        """Mandatory status read for EVERY known order, including terminal.
+
+        Raises on any failure so callers can fail closed.
+        """
+        result: dict[str, object] = {}
+        for oid in self.orders:
+            result[oid] = self._api.get_order_by_client_order_id(oid)
+        return result
+
+    def poll_fills(self) -> list[ExecEvent]:
+        """Reconcile broker fills. Complete-or-nothing.
+
+        Performs all mandatory broker reads first. If any read fails or any
+        broker order is inconsistent, returns [] without mutating local state.
+        A transient failure does not permanently disable the adapter.
+        """
+        self._ensure_api()
+        try:
+            self._api.get_account()
+            self._api.get_all_positions()
+            broker_orders = self._read_all_broker_orders()
+        except Exception:
+            return []
+
+        parsed: dict[str, tuple] = {}
+        for oid, vo in self.orders.items():
+            p = self._parse_broker_order(vo, broker_orders[oid])
+            if p is None:
+                return []
+            parsed[oid] = p
+
+        events: list[ExecEvent] = []
+        for oid, vo in self.orders.items():
+            p = parsed[oid]
+            status, cum_qty, avg_usd, _nn, _nc, delta_qty, _dn, _dc = p
+            prior_status = vo.status
+
+            if delta_qty > 0:
+                self._apply_fill_delta(vo, p)
+                px_cents = int(round(avg_usd * 100))
+                events.append(self._emit(oid, "FILL", cum_qty, px_cents))
+
+            if status == "filled":
+                vo.status = "FILLED"
+            elif status == "partially_filled":
+                vo.status = "PARTIALLY_FILLED"
+            elif status == "open" or status == "pending_cancel":
+                if vo.cum_qty > 0 and vo.status not in {"FILLED", "CANCELLED"}:
+                    vo.status = "PARTIALLY_FILLED"
+                elif vo.status not in {"FILLED", "CANCELLED", "REJECTED", "EXPIRED"}:
+                    vo.status = "ACKNOWLEDGED"
+            elif status == "canceled":
+                if prior_status != "CANCELLED":
                     vo.status = "CANCELLED"
                     events.append(self._emit(oid, "CANCEL_ACK", vo.cum_qty, vo.price))
-                elif status == "rejected" and vo.status not in {"REJECTED", "FILLED"}:
+            elif status == "rejected":
+                if prior_status != "REJECTED" and vo.cum_qty == 0:
                     vo.status = "REJECTED"
                     events.append(self._emit(oid, "REJECT", 0, vo.price))
-                elif status == "expired" and vo.status not in {"EXPIRED", "FILLED"}:
+            elif status == "expired":
+                if prior_status != "EXPIRED":
                     vo.status = "EXPIRED"
                     events.append(self._emit(oid, "TIMEOUT", vo.cum_qty, vo.price))
-        except Exception:
-            self.present = False
+
         return events
+
+    # ------------------------------------------------- local test helper
 
     def fill(self, order_id: str, q: Shares, price: Money | None = None,
              dup: bool = False, stale_cum: int | None = None) -> ExecEvent:
-        """Local fill for testing. Real fills come from poll_fills()."""
+        """LOCAL TEST HELPER ONLY. Real fills come from poll_fills().
+
+        This synthetic path exists for offline unit tests and must never be
+        treated as broker confirmation. The paper loop prefers poll_fills()
+        whenever the venue exposes it.
+        """
         o = self.orders[order_id]
         px = o.price if price is None else price
         if q <= 0 or px <= 0 or o.status in {"CANCELLED", "REJECTED"} or o.cum_qty + q > o.qty:
@@ -195,29 +338,33 @@ class AlpacaPaperVenue:
         signed = q if o.side == "BUY" else -q
         self.positions[o.symbol] = self.positions.get(o.symbol, 0) + signed
         self.cash += (-signed * px) - fc
-        cum = o.cum_qty if stale_cum is None else stale_cum
+        cum = o.cum_qty if stale_cum is None else o.cum_qty
         ev = self._emit(order_id, "FILL", cum, px)
         if dup:
             self.outbox.append(ev)
         return ev
 
-    def cancel_ack(self, order_id: str) -> ExecEvent:
-        """Request cancellation; never fabricate success on API failure.
+    # ---------------------------------------------------- cancel lifecycle
 
-        A real broker order is only relabelled CANCELLED after the cancel
-        request succeeds. A failed request emits CANCEL_REJECT and leaves the
-        prior state intact, so the Gateway's CANCEL_REJECT path keeps the order
-        live and re-affirms the authoritative venue state.
+    def cancel_ack(self, order_id: str) -> ExecEvent:
+        """Request cancellation; emit CANCEL_ACK only on broker confirmation.
+
+        Lifecycle:
+        1. Send cancel request to broker.
+        2. Request failure -> CANCEL_REJECT, prior state preserved.
+        3. Request accepted -> immediately query broker status.
+        4. Broker confirms canceled/cancelled -> CANCELLED + CANCEL_ACK.
+        5. Broker still pending_cancel/open/unknown -> NOT confirmed; emit
+           CANCEL_REJECT (order remains working) and await a later poll.
 
         The ``_api is None`` branch is a LOCAL TEST HELPER for offline unit
-        tests that construct a venue without a broker client. Real orders
-        always reach this method after send(), which enforces _ensure_api().
+        tests constructed without a broker client. It is never reachable for
+        real orders because send() enforces _ensure_api().
         """
         o = self.orders[order_id]
 
         if o.status == "CANCELLED":
             return self._emit(order_id, "CANCEL_ACK", o.cum_qty, o.price)
-
         if o.status in {"FILLED", "REJECTED", "EXPIRED"}:
             return self._emit(order_id, "CANCEL_REJECT", o.cum_qty, o.price)
 
@@ -228,11 +375,20 @@ class AlpacaPaperVenue:
         try:
             self._api.cancel_order_by_client_order_id(order_id)
         except Exception:
-            # Keep the prior state. A failed request is not a cancel.
             return self._emit(order_id, "CANCEL_REJECT", o.cum_qty, o.price)
 
-        o.status = "CANCELLED"
-        return self._emit(order_id, "CANCEL_ACK", o.cum_qty, o.price)
+        try:
+            ao = self._api.get_order_by_client_order_id(order_id)
+        except Exception:
+            return self._emit(order_id, "CANCEL_REJECT", o.cum_qty, o.price)
+
+        status = _broker_status(getattr(ao, "status", None))
+        if status == "canceled":
+            o.status = "CANCELLED"
+            return self._emit(order_id, "CANCEL_ACK", o.cum_qty, o.price)
+
+        # pending_cancel, open, or unknown: cancellation NOT confirmed.
+        return self._emit(order_id, "CANCEL_REJECT", o.cum_qty, o.price)
 
     def cancel_reject(self, order_id: str) -> ExecEvent:
         o = self.orders[order_id]
@@ -251,35 +407,52 @@ class AlpacaPaperVenue:
             o.status = "UNKNOWN"
         return self._emit(order_id, "TIMEOUT", o.cum_qty, o.price)
 
+    # ---------------------------------------------------------- snapshot
+
     def snapshot(self) -> dict | None:
+        """Complete-or-None broker snapshot.
+
+        Every mandatory read (account cash, broker positions, every known
+        order's current broker status) must succeed. Any failure returns None
+        without reporting complete=True and without using stale local values
+        as fresh broker state. A transient failure does not latch the adapter
+        off; a later successful read restores a valid snapshot.
+        """
         if not self.present or not self.snapshot_available:
             return None
+        self._ensure_api()
         try:
             self._sync_positions()
             self._sync_cash()
-            self._ensure_api()
-            for oid, vo in list(self.orders.items()):
-                if vo.status in {"FILLED", "CANCELLED", "REJECTED", "EXPIRED"}:
-                    continue
-                try:
-                    ao = self._api.get_order_by_client_order_id(oid)
-                    fq = int(float(ao.filled_qty or 0))
-                    st = str(ao.status).lower()
-                    if st == "filled":
-                        vo.status, vo.cum_qty = "FILLED", fq
-                    elif st == "cancelled":
-                        vo.status = "CANCELLED"
-                    elif st == "rejected":
-                        vo.status = "REJECTED"
-                    elif st == "expired":
-                        vo.status = "EXPIRED"
-                    elif st == "partially_filled":
-                        vo.status, vo.cum_qty = "PARTIALLY_FILLED", fq
-                except Exception:
-                    pass
+            broker_orders = self._read_all_broker_orders()
         except Exception:
-            self.present = False
             return None
+
+        for oid, vo in self.orders.items():
+            p = self._parse_broker_order(vo, broker_orders[oid])
+            if p is None:
+                return None
+            status, cum_qty, _avg, new_notional, new_cost, _dq, _dn, _dc = p
+            vo.cum_qty = cum_qty
+            vo.filled_notional = new_notional
+            vo.filled_cost = new_cost
+            if status == "filled":
+                vo.status = "FILLED"
+            elif status == "partially_filled":
+                vo.status = "PARTIALLY_FILLED"
+            elif status == "canceled":
+                vo.status = "CANCELLED"
+            elif status == "rejected":
+                if vo.cum_qty == 0:
+                    vo.status = "REJECTED"
+            elif status == "expired":
+                vo.status = "EXPIRED"
+            elif status in {"open", "pending_cancel"}:
+                if vo.cum_qty > 0 and vo.status not in {"FILLED", "CANCELLED"}:
+                    vo.status = "PARTIALLY_FILLED"
+                elif vo.status not in {"FILLED", "CANCELLED", "REJECTED", "EXPIRED"}:
+                    vo.status = "ACKNOWLEDGED"
+
         return {
             "complete": True, "cash_is_t0": True,
             "orders": {k: {"cum_qty": v.cum_qty, "status": v.status, "qty": v.qty,

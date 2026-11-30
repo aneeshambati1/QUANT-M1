@@ -6,8 +6,17 @@ strategy. Uses purged walk-forward + stationary block bootstrap + 1x/2x cost
 curve, and reports DSR/PBO as diagnostics (weak power on short samples).
 
 Reuses existing helpers: cscv.purge_embargo, dsr.deflated_sharpe, pbo.pbo_cscv.
-Costs are per ONE-WAY leg (base 10bp => 20bp round-trip). Hurdle is net
-incremental utility vs an equal-weight Core-only counterfactual after own costs.
+Costs are per ONE-WAY leg (base 10bp => 20bp round-trip), computed from ACTUAL
+position changes (turnover), not a fixed assumed drag. Hurdle is net incremental
+utility vs an equal-weight Core-only counterfactual after own costs.
+
+Methodology repairs:
+  - T1 activation is CONDITIONAL on a frozen low-volatility uptrend state.
+  - T4 activation uses a volatility-state trigger (realized-vol percentile),
+    not correlation alone.
+  - Costs derive from actual daily turnover of the weight path.
+  - PBO is computed across genuine strategy CANDIDATES (conditional vs
+    unconditional variants), never across cost scenarios.
 
 RESEARCH / PAPER ONLY. Grants no authority. Routes no orders.
 """
@@ -27,14 +36,12 @@ from .pbo import pbo_cscv
 TRADING_DAYS = 252
 LABEL = "PROVISIONAL_EXPLORATORY"
 
-
 def _sharpe_ann(r: np.ndarray) -> float:
     r = np.asarray(r, dtype=float)
     if len(r) < 2:
         return 0.0
     s = r.std(ddof=1)
     return float(r.mean() / s * math.sqrt(TRADING_DAYS)) if s > 1e-12 else 0.0
-
 
 def stationary_bootstrap_ci(r: np.ndarray, *, n_boot: int = 2000,
                             mean_block: float = 10.0, alpha: float = 0.10,
@@ -65,7 +72,6 @@ def stationary_bootstrap_ci(r: np.ndarray, *, n_boot: int = 2000,
     hi = float(np.quantile(stats, 1 - alpha / 2))
     return lo, hi
 
-
 def purged_walk_forward(n_obs: int, n_folds: int, horizon: int,
                         embargo: int) -> list[tuple[np.ndarray, np.ndarray]]:
     """Anchored expanding train / contiguous test folds with purge + embargo."""
@@ -81,7 +87,6 @@ def purged_walk_forward(n_obs: int, n_folds: int, horizon: int,
             folds.append((train, test))
     return folds
 
-
 @dataclass
 class FalsificationReport:
     hypothesis: str
@@ -94,6 +99,8 @@ class FalsificationReport:
     dsr: dict
     pbo: Optional[dict]
     verdict: str
+    core_counterfactual_sharpe: float = 0.0
+    incremental_sharpe_net: float = 0.0
     grants_authority: bool = False
 
     def as_dict(self) -> dict:
@@ -104,49 +111,81 @@ class FalsificationReport:
             "bootstrap_ci_net": list(self.bootstrap_ci_net),
             "cost_curve": self.cost_curve, "dsr": self.dsr,
             "pbo": self.pbo, "verdict": self.verdict,
+            "core_counterfactual_sharpe": self.core_counterfactual_sharpe,
+            "incremental_sharpe_net": self.incremental_sharpe_net,
             "grants_authority": False,
         }
 
+def _weight_path_returns(c: np.ndarray, weights: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    """Daily return series and daily one-way turnover from a causal weight path.
 
-def _t1_proxy_returns(close: pd.DataFrame, lookback: int = 21,
-                      top_frac: float = 0.2, hold: int = 5) -> np.ndarray:
-    """Daily mark-to-market return of a top-quintile risk-adjusted momentum book.
+    weights[t] is the portfolio weight vector applied over t->t+1 (decided at t).
+    Turnover at t = 0.5 * sum|w[t] - w[t-1]| (one-way fraction of NAV).
+    """
+    n, k = c.shape
+    rets = np.zeros(n - 1)
+    turnover = np.zeros(n - 1)
+    prev = np.zeros(k)
+    for t in range(n - 1):
+        w = weights[t]
+        rets[t] = float(w @ (c[t + 1] / c[t] - 1.0))
+        turnover[t] = 0.5 * float(np.abs(w - prev).sum())
+        prev = w
+    return rets, turnover
 
-    Causal: weights at t use info through t; return accrues t->t+1. Rebalance
-    every `hold` sessions. Equal-weight within selected names.
+def _t1_weights(close: pd.DataFrame, lookback: int = 21, top_frac: float = 0.2,
+                hold: int = 5, conditional: bool = True) -> np.ndarray:
+    """Causal top-quintile risk-adjusted momentum weights.
+
+    conditional=True gates activation on a frozen low-volatility uptrend state:
+    broad proxy above its 50-session mean AND realized vol below its trailing
+    60th percentile. When inactive, weights are zero (cash).
     """
     c = close.to_numpy(dtype=float)
     n, k = c.shape
-    rets = np.zeros(n - 1)
     vol = close.pct_change().rolling(lookback).std().to_numpy(dtype=float)
     mom = close.pct_change(lookback).to_numpy(dtype=float)
+    proxy = c.mean(axis=1)
+    sma = pd.Series(proxy).rolling(50).mean().to_numpy(dtype=float)
+    rv = pd.Series(proxy).pct_change().rolling(lookback).std().to_numpy(dtype=float)
+    rv_pct = pd.Series(rv).rolling(252, min_periods=60).rank(pct=True).to_numpy(dtype=float)
+    weights = np.zeros((n, k))
     sel = np.zeros(k)
     for t in range(lookback, n - 1):
-        if (t - lookback) % hold == 0:
+        active = True
+        if conditional:
+            active = (np.isfinite(sma[t]) and proxy[t] > sma[t]
+                      and np.isfinite(rv_pct[t]) and rv_pct[t] < 0.60)
+        if not active:
+            sel = np.zeros(k)
+        elif (t - lookback) % hold == 0:
             score = np.where(np.isfinite(vol[t]) & (vol[t] > 1e-12),
                              mom[t] / vol[t], -np.inf)
             m = max(1, int(k * top_frac))
             order = np.argsort(-score)[:m]
             sel = np.zeros(k)
             sel[order] = 1.0 / m
-        rets[t] = float(sel @ (c[t + 1] / c[t] - 1.0))
-    return rets[lookback:]
+        weights[t] = sel
+    return weights
 
+def _t4_weights(close: pd.DataFrame, corr_window: int = 63, threshold: float = 0.75,
+                defensive=("TLT", "GLD", "IEF"), vol_state: bool = True) -> np.ndarray:
+    """Causal defensive rotation weights.
 
-def _t4_defensive_returns(close: pd.DataFrame, corr_window: int = 63,
-                          threshold: float = 0.75,
-                          defensive=("TLT", "GLD", "IEF")) -> np.ndarray:
-    """Daily return of correlation-triggered defensive rotation vs equity book.
-
-    Causal: correlation at t uses returns through t; position applies t->t+1.
+    vol_state=True adds a realized-volatility-percentile trigger: rotate to
+    defensives only when correlation >= threshold AND realized vol percentile
+    is elevated (>= 0.70). Otherwise hold the equity book.
     """
     c = close.to_numpy(dtype=float)
     cols = list(close.columns)
     n, k = c.shape
     daily = close.pct_change().to_numpy(dtype=float)
-    rets = np.zeros(n - 1)
+    proxy = c.mean(axis=1)
+    rv = pd.Series(proxy).pct_change().rolling(21).std().to_numpy(dtype=float)
+    rv_pct = pd.Series(rv).rolling(252, min_periods=60).rank(pct=True).to_numpy(dtype=float)
     def_idx = [cols.index(s) for s in defensive if s in cols]
     eq_idx = [i for i in range(k) if i not in def_idx] or list(range(k))
+    weights = np.zeros((n, k))
     for t in range(corr_window, n - 1):
         win = daily[t - corr_window + 1:t + 1]
         win = win[np.all(np.isfinite(win), axis=1)]
@@ -155,74 +194,104 @@ def _t4_defensive_returns(close: pd.DataFrame, corr_window: int = 63,
         else:
             corr = np.corrcoef(win, rowvar=False)
             avg_corr = float(np.mean(corr[~np.eye(k, dtype=bool)]))
-        idx = def_idx if (avg_corr >= threshold and def_idx) else eq_idx
+        risk_off = avg_corr >= threshold
+        if vol_state:
+            risk_off = risk_off and np.isfinite(rv_pct[t]) and rv_pct[t] >= 0.70
+        idx = def_idx if (risk_off and def_idx) else eq_idx
         w = np.zeros(k)
         w[idx] = 1.0 / len(idx)
-        rets[t] = float(w @ (c[t + 1] / c[t] - 1.0))
-    return rets[corr_window:]
+        weights[t] = w
+    return weights
 
+def _core_weights(close: pd.DataFrame) -> np.ndarray:
+    """Equal-weight Core-only counterfactual (fully invested, buy-and-hold)."""
+    c = close.to_numpy(dtype=float)
+    n, k = c.shape
+    w = np.full(k, 1.0 / k)
+    return np.tile(w, (n, 1))
 
-def _apply_cost(rets: np.ndarray, turnover_per_day: float,
-                cost_bps_per_leg: float, multiplier: float) -> np.ndarray:
-    """Subtract daily cost drag = turnover * 2 legs * cost_bps * multiplier."""
-    drag = turnover_per_day * 2.0 * (cost_bps_per_leg * multiplier) / 10_000.0
-    return rets - drag
-
+def _net_returns(gross: np.ndarray, turnover: np.ndarray,
+                 cost_bps_per_leg: float, multiplier: float) -> np.ndarray:
+    """Subtract actual per-day cost = turnover * 2 legs * cost_bps * multiplier."""
+    drag = turnover * 2.0 * (cost_bps_per_leg * multiplier) / 10_000.0
+    return gross - drag
 
 def falsify(hypothesis: str, close: pd.DataFrame, *,
             cost_bps_per_leg: float = 10.0, n_folds: int = 3,
             n_trials: int = 4, seed: int = 0) -> FalsificationReport:
-    """Run coarse falsification for 'T1' or 'T4'. Never graduates."""
+    """Run coarse falsification for 'T1' or 'T4'. Never graduates.
+
+    Hurdle: net incremental Sharpe vs an equal-weight Core-only counterfactual.
+    PBO is computed across genuine candidates (conditional vs unconditional),
+    not across cost scenarios.
+    """
     if hypothesis == "T1":
-        gross = _t1_proxy_returns(close)
-        turnover = 1.0 / 5.0  # rebalance every 5 sessions
+        w_cond = _t1_weights(close, conditional=True)
+        w_uncond = _t1_weights(close, conditional=False)
         horizon = 5
+        start = 21
     elif hypothesis == "T4":
-        gross = _t4_defensive_returns(close)
-        turnover = 1.0 / 10.0
+        w_cond = _t4_weights(close, vol_state=True)
+        w_uncond = _t4_weights(close, vol_state=False)
         horizon = 10
+        start = 63
     else:
         raise ValueError("hypothesis must be 'T1' or 'T4' for Tier-0 falsification")
 
-    n = len(gross)
+    c = close.to_numpy(dtype=float)
+    gross_c, turn_c = _weight_path_returns(c, w_cond)
+    gross_u, turn_u = _weight_path_returns(c, w_uncond)
+    core_gross, _ = _weight_path_returns(c, _core_weights(close))
+
+    # Align all series to the common warm-up start.
+    gross_c, turn_c = gross_c[start:], turn_c[start:]
+    gross_u, turn_u = gross_u[start:], turn_u[start:]
+    core_gross = core_gross[start:]
+    n = len(gross_c)
     if n < 60:
         raise ValueError("insufficient observations for falsification")
 
     cost_curve = {}
     for mult in (1.0, 2.0):
-        net = _apply_cost(gross, turnover, cost_bps_per_leg, mult)
+        net = _net_returns(gross_c, turn_c, cost_bps_per_leg, mult)
         cost_curve[f"{mult:g}x"] = {
             "sharpe_net": _sharpe_ann(net),
             "mean_daily_net": float(net.mean()),
         }
-    net_1x = _apply_cost(gross, turnover, cost_bps_per_leg, 1.0)
+    net_1x = _net_returns(gross_c, turn_c, cost_bps_per_leg, 1.0)
+    core_sharpe = _sharpe_ann(core_gross)
+    incremental = net_1x - core_gross  # daily incremental vs Core-only
 
     folds = purged_walk_forward(n, n_folds, horizon, embargo=horizon)
-    fold_sharpes = [_sharpe_ann(net_1x[te]) for _, te in folds]
-    ci = stationary_bootstrap_ci(net_1x, mean_block=max(horizon, 10), seed=seed)
+    fold_sharpes = [_sharpe_ann(incremental[te]) for _, te in folds]
+    ci = stationary_bootstrap_ci(incremental, mean_block=max(horizon, 10), seed=seed)
 
-    skew = float(pd.Series(net_1x).skew())
-    kurt = float(pd.Series(net_1x).kurtosis() + 3.0)
-    dsr = deflated_sharpe(_sharpe_ann(net_1x), n_obs=n, n_trials=n_trials,
+    skew = float(pd.Series(incremental).skew())
+    kurt = float(pd.Series(incremental).kurtosis() + 3.0)
+    dsr = deflated_sharpe(_sharpe_ann(incremental), n_obs=n, n_trials=n_trials,
                           skew=skew, kurtosis_raw=kurt)
 
-    # PBO across the two cost variants as a minimal candidate pool (diagnostic).
+    # PBO across genuine strategy candidates (conditional vs unconditional),
+    # both net of actual turnover costs. NOT across cost scenarios.
     pbo = None
     try:
-        pbo = pbo_cscv({"1x": net_1x,
-                        "2x": _apply_cost(gross, turnover, cost_bps_per_leg, 2.0)},
-                       n_groups=6, label_horizon=horizon, embargo=horizon)
+        pbo = pbo_cscv(
+            {"conditional": net_1x,
+             "unconditional": _net_returns(gross_u, turn_u, cost_bps_per_leg, 1.0)},
+            n_groups=6, label_horizon=horizon, embargo=horizon)
     except Exception:
         pbo = None
 
-    # Verdict: coarse kill if net Sharpe <= 0 at 1x OR lower CI <= 0.
-    killed = (cost_curve["1x"]["sharpe_net"] <= 0.0) or (ci[0] <= 0.0)
+    # Verdict: coarse kill if incremental net Sharpe <= 0 OR lower CI <= 0.
+    killed = (_sharpe_ann(incremental) <= 0.0) or (ci[0] <= 0.0)
     verdict = "KILLED_COARSE" if killed else "INCONCLUSIVE_NOT_GRADUATED"
 
     return FalsificationReport(
         hypothesis=hypothesis, label=LABEL, n_obs=n,
         fold_sharpes_net=fold_sharpes,
-        pooled_sharpe_net=_sharpe_ann(net_1x),
+        pooled_sharpe_net=_sharpe_ann(incremental),
         bootstrap_ci_net=ci, cost_curve=cost_curve, dsr=dsr, pbo=pbo,
         verdict=verdict,
+        core_counterfactual_sharpe=core_sharpe,
+        incremental_sharpe_net=_sharpe_ann(incremental),
     )

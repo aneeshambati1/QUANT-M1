@@ -26,7 +26,6 @@ from .execution import dispatch_intents, generate_intents
 
 _ACCEPTED_FILL = frozenset({"APPLIED", "SNAPSHOT_RECONCILED"})
 
-
 @dataclass
 class PaperStepReport:
     trade_date: int
@@ -69,7 +68,6 @@ class PaperStepReport:
             "predictive_status": self.predictive_status,
         }
 
-
 @dataclass
 class PaperSessionReport:
     step: PaperStepReport
@@ -85,16 +83,13 @@ class PaperSessionReport:
                 "pending": list(self.pending),
                 "matured": copy.deepcopy(self.matured)}
 
-
 def _cash_equivalent(ledger) -> int:
     return ledger.state.cash_settled + ledger.state.receivable_total()
-
 
 def _book_state(ledger) -> dict:
     return {"cash_cents": int(ledger.state.cash_settled),
             "positions": {s: int(q) for s, q in ledger.state.positions.items()},
             "receivables": [[int(d), int(a)] for d, a in ledger.state.receivables]}
-
 
 def _capture_start(sx) -> dict:
     ledger = sx["ledger"]
@@ -107,11 +102,9 @@ def _capture_start(sx) -> dict:
             "mark_wall": ledger.state.mark_wall,
             "last_settled_session": ledger.last_settled_session}
 
-
 def _clean_start(ledger) -> bool:
     return not ledger.working_active() and not any(
         v != 0 for v in ledger.reserved.values())
-
 
 def _advance_session(sx, new_trade_date: int, new_mark_wall: int,
                      new_marks: Mapping[str, int]) -> None:
@@ -138,7 +131,6 @@ def _advance_session(sx, new_trade_date: int, new_mark_wall: int,
                       {"trade_date": new_trade_date, "mark_wall": new_mark_wall},
                       clock.next())
         gw._persist()
-
 
 def run_paper_step(
     sx: Mapping,
@@ -235,6 +227,10 @@ def run_paper_step(
                 else:
                     note = f"fill processing outcome: {outcome}"
                     break
+            # Reconcile broker connectivity even when no fills occurred, so an
+            # incomplete snapshot fail-closes the gateway rather than silently
+            # leaving it connected. Mock path below is unchanged.
+            gw._reconcile_snapshot()
         else:
             snap = venue.snapshot() or {}
             venue_orders = snap.get("orders", {})
@@ -292,7 +288,6 @@ def run_paper_step(
         predictive_status=predictive_status,
     )
 
-
 def _shadow_system(real_sx, start: Mapping, tmpdir: str):
     """Isolated counterfactual bound to the REAL mandate/universe.
 
@@ -323,14 +318,12 @@ def _shadow_system(real_sx, start: Mapping, tmpdir: str):
     sx["ledger"].persist()
     return sx
 
-
 def _observation_id(model_id, decision_as_of, fill_trade_date, horizon_days) -> str:
     payload = json.dumps({"model_id": model_id, "decision_as_of": decision_as_of,
                           "fill_trade_date": fill_trade_date,
                           "horizon_days": horizon_days},
                          sort_keys=True, separators=(",", ":"))
     return hashlib.sha256(payload.encode("utf-8")).hexdigest()
-
 
 def _apply_matured(trackers: Mapping, matured: list) -> list:
     updated = []
@@ -341,7 +334,6 @@ def _apply_matured(trackers: Mapping, matured: list) -> list:
         tracker.update(rec["value"], horizon_days=rec["horizon_days"])
         updated.append(rec["model_id"])
     return updated
-
 
 def _legacy_loo(sx, start, market_state, trackers, forecasts, step, *,
                 new_trade_date, new_mark_wall, new_marks, allocator,
@@ -366,7 +358,6 @@ def _legacy_loo(sx, start, market_state, trackers, forecasts, step, *,
         finally:
             shutil.rmtree(tmp, ignore_errors=True)
     return contributions
-
 
 def run_paper_session(sx, market_state, trackers, forecasts, *, new_trade_date,
                       new_mark_wall, new_marks, allocator, min_trade_bps=10,
@@ -480,7 +471,6 @@ def run_paper_session(sx, market_state, trackers, forecasts, *, new_trade_date,
     return PaperSessionReport(step=step, contributions=contributions,
                               attributed=attributed, pending=pending,
                               matured=matured_before)
-
 
 def run_paper_sessions(sx, sessions, trackers, *, allocator, min_trade_bps=10,
                        cost_bps=10, attribute=True,

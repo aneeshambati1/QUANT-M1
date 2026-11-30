@@ -4,6 +4,9 @@ All four start as EvidenceCategory.INCONCLUSIVE (B): no strategy has
 demonstrated profitability. They are shadow/experimental only until validated
 evidence promotes them. T2/T3 require Tier-1 data and are unavailable on the
 current close-only panel. Registration grants no authority.
+
+Predicates are module-level named functions (stable identity) so that repeated
+builds produce equal contracts and registration is idempotent.
 """
 from __future__ import annotations
 
@@ -12,12 +15,27 @@ from ..contracts import EvidenceCategory, StrategyContract, StrategyStatus
 from ..registry import StrategyRegistry
 
 
-def _always_false(ctx):
-    return False
+# --- Activation predicates (named, stable identity) ---
 
+def _t1_activate(ctx):
+    return ctx.get("dispersion", 0.0) > 0.0 and ctx.get("adv_verified", False) is True
+
+
+def _t2_activate(ctx):
+    return ctx.get("breakout_confirmed", False) is True
+
+
+def _t3_activate(ctx):
+    return ctx.get("dislocation_eligible", False) is True
+
+
+def _t4_activate(ctx):
+    return ctx.get("regime") in ("risk_off", "crisis")
+
+
+# --- Veto predicates (named, stable identity, fail-closed) ---
 
 def _veto_unknown_liquidity(ctx):
-    # Fail-closed: if liquidity verification absent, veto.
     return ctx.get("adv_verified", False) is not True
 
 
@@ -26,11 +44,11 @@ def _veto_unknown_regime(ctx):
 
 
 def _veto_missing_ohlcv(ctx):
-    return not (ctx.get("ohlcv_verified", False) is True)
+    return ctx.get("ohlcv_verified", False) is not True
 
 
 def _veto_missing_liquidity(ctx):
-    return not (ctx.get("liquidity_verified", False) is True)
+    return ctx.get("liquidity_verified", False) is not True
 
 
 def build_phase1_contracts() -> list[StrategyContract]:
@@ -50,7 +68,7 @@ def build_phase1_contracts() -> list[StrategyContract]:
             universe="sector_thematic_etfs",
             min_data_tier=DataTier.TIER_0,
             required_fields=("sector_dispersion", "adv_verified"),
-            activation_predicate=lambda ctx: ctx.get("dispersion", 0.0) > 0.0 and ctx.get("adv_verified", False) is True,
+            activation_predicate=_t1_activate,
             veto_predicates=(_veto_unknown_liquidity,),
             horizon_min=5, horizon_max=25,
             thesis_invalidation=("leadership_reversal",),
@@ -64,7 +82,7 @@ def build_phase1_contracts() -> list[StrategyContract]:
             universe="liquid_etfs",
             min_data_tier=DataTier.TIER_1,
             required_fields=("ohlcv_verified",),
-            activation_predicate=lambda ctx: ctx.get("breakout_confirmed", False) is True,
+            activation_predicate=_t2_activate,
             veto_predicates=(_veto_missing_ohlcv,),
             horizon_min=2, horizon_max=15,
             thesis_invalidation=("breakout_failure", "volume_dry_up"),
@@ -78,7 +96,7 @@ def build_phase1_contracts() -> list[StrategyContract]:
             universe="broad_sector_etfs",
             min_data_tier=DataTier.TIER_1,
             required_fields=("liquidity_verified", "adverse_event_veto"),
-            activation_predicate=lambda ctx: ctx.get("dislocation_eligible", False) is True,
+            activation_predicate=_t3_activate,
             veto_predicates=(_veto_missing_liquidity,),
             horizon_min=1, horizon_max=5,
             thesis_invalidation=("adverse_event_confirmed", "continued_dislocation"),
@@ -92,7 +110,7 @@ def build_phase1_contracts() -> list[StrategyContract]:
             universe="multi_asset_etfs",
             min_data_tier=DataTier.TIER_0,
             required_fields=("avg_corr",),
-            activation_predicate=lambda ctx: ctx.get("regime") in ("risk_off", "crisis"),
+            activation_predicate=_t4_activate,
             veto_predicates=(_veto_unknown_regime,),
             horizon_min=3, horizon_max=20,
             thesis_invalidation=("regime_normalization",),

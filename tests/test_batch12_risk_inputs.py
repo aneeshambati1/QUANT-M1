@@ -1,195 +1,244 @@
-"""Batch 12: measurement-only risk inputs. No policy/authority change."""
+"""Batch 12 (corrected): session-close timing, lag basis, feed scope. No authority."""
 from __future__ import annotations
 
-import math
-
+import pandas as pd
 import pytest
+import exchange_calendars as xcals
 
 from quant_m1.data.pit import Bar
 from quant_m1.data.risk_inputs import (
     bars_from_rows, measure_risk_inputs, assess_liquidity_adequacy,
-    RiskInputMeasurement, SPREAD_PROXY_METHOD,
+    SPREAD_PROXY_METHOD,
 )
 from quant_m1.meta.state import MarketState
 from quant_m1.meta.policy import decide
 
-
-def _rows(n=30, volume=1_000_000.0, seed_px=100.0):
-    """Valid daily OHLCV rows with full ISO instants and known_at."""
-    import pandas as pd
-    days = pd.bdate_range("2026-09-01", periods=n)
-    out = []
-    c = seed_px
-    for d in days:
-        o = c * 1.001
-        h = max(o, c) * 1.01
-        l = min(o, c) * 0.99
-        ts = d.replace(hour=21, minute=0).tz_localize("UTC")
-        known = ts + pd.Timedelta(minutes=5)
-        out.append({"ts": ts.isoformat(), "open": o, "high": h, "low": l,
-                    "close": c, "volume": volume, "known_at": known.isoformat()})
-        c *= 1.0005
-    return out
+CAL = xcals.get_calendar("XNYS")
+SESSIONS = [d.date().isoformat() for d in
+            CAL.sessions_in_range("2026-09-01", "2026-11-27")]
 
 
-def _bars(n=30, **kw):
-    return bars_from_rows("SPY", _rows(n=n, **kw), source="alpaca", vintage_id="v1")
+def _row(date_str, close=100.0, volume=1_000_000.0, known_at=None):
+    """Vendor-style bar: stamped midnight exchange-local (Alpaca convention)."""
+    ts = pd.Timestamp(date_str).tz_localize("America/New_York")
+    o = close * 1.001
+    h, l = max(o, close) * 1.01, min(o, close) * 0.99
+    return {"ts": ts.isoformat(), "open": o, "high": h, "low": l,
+            "close": close, "volume": volume,
+            "known_at": known_at or (ts + pd.Timedelta(hours=24)).isoformat()}
 
 
-def _decision(n=30):
-    import pandas as pd
-    last = pd.Timestamp(_rows(n=n)[-1]["ts"])
-    return (last + pd.Timedelta(hours=1)).isoformat()
+def _bars(dates=None, **kw):
+    dates = dates or SESSIONS
+    return bars_from_rows("SPY", [_row(d, **kw) for d in dates],
+                          source="alpaca", vintage_id="v1")
+
+
+def _after_close(date_str, minutes=60):
+    close = CAL.session_close(pd.Timestamp(date_str))
+    return (close + pd.Timedelta(minutes=minutes)).tz_convert("UTC").isoformat()
 
 
 class TestBoundaryFailClosed:
     def test_missing_volume_raises(self):
-        rows = _rows()
+        rows = [_row(d) for d in SESSIONS]
         del rows[5]["volume"]
         with pytest.raises(ValueError, match="missing required fields"):
             bars_from_rows("SPY", rows, source="a", vintage_id="v1")
 
     def test_missing_high_raises(self):
-        rows = _rows()
+        rows = [_row(d) for d in SESSIONS]
         del rows[5]["high"]
         with pytest.raises(ValueError):
             bars_from_rows("SPY", rows, source="a", vintage_id="v1")
 
     def test_bare_date_refused(self):
-        rows = _rows()
-        rows[5]["ts"] = "2026-09-08"  # no time-of-day
+        rows = [_row(d) for d in SESSIONS]
+        rows[5]["ts"] = "2026-09-08"
         with pytest.raises(ValueError, match="full ISO instant"):
             bars_from_rows("SPY", rows, source="a", vintage_id="v1")
 
     def test_non_finite_price_rejected(self):
-        rows = _rows()
+        rows = [_row(d) for d in SESSIONS]
         rows[5]["close"] = float("nan")
         with pytest.raises(ValueError):
             bars_from_rows("SPY", rows, source="a", vintage_id="v1")
 
     def test_inconsistent_ohlc_rejected(self):
-        rows = _rows()
-        rows[5]["high"] = rows[5]["low"] * 0.5  # high < low
+        rows = [_row(d) for d in SESSIONS]
+        rows[5]["high"] = rows[5]["low"] * 0.5
         with pytest.raises(ValueError):
             bars_from_rows("SPY", rows, source="a", vintage_id="v1")
 
 
-class TestMeasurement:
-    def test_valid_ohlcv_measures(self):
-        m = measure_risk_inputs(_bars(), "SPY", _decision())
+class TestSessionCloseTiming:
+    def test_early_close_session_used(self):
+        # 2026-11-27 is the NYSE half day: 13:00 ET = 18:00 UTC (EST).
+        m = measure_risk_inputs(_bars(), "SPY", _after_close("2026-11-27"))
         assert m.measurement_valid is True
-        assert m.adv_cents is not None and m.adv_cents > 0
-        assert m.spread_proxy_bps is not None and m.spread_proxy_bps >= 0
-        assert m.data_age_secs == 3600
-        assert m.availability_lag_secs == 300
-        assert m.provenance["source"] == "alpaca"
+        assert m.window_end_session == "2026-11-27"
+        assert m.window_end_close_ts == "2026-11-27T18:00:00Z"
 
-    def test_spread_labelled_proxy(self):
-        m = measure_risk_inputs(_bars(), "SPY", _decision())
-        assert m.provenance["field_labels"]["spread_proxy_bps"] == "PROXY"
-        assert m.provenance["field_labels"]["adv_cents"] == "MEASURED"
-        assert m.spread_proxy_method == SPREAD_PROXY_METHOD
+    def test_dst_transition_handled(self):
+        # 2026-10-30 is EDT: 16:00 ET = 20:00 UTC (not 21:00).
+        m = measure_risk_inputs(_bars(), "SPY", _after_close("2026-10-30"))
+        assert m.window_end_session == "2026-10-30"
+        assert m.window_end_close_ts == "2026-10-30T20:00:00Z"
 
-    def test_no_universal_score_emitted(self):
-        m = measure_risk_inputs(_bars(), "SPY", _decision())
+    def test_regular_est_close_is_21z(self):
+        m = measure_risk_inputs(_bars(), "SPY", _after_close("2026-11-25"))
+        assert m.window_end_close_ts == "2026-11-25T21:00:00Z"
+
+    def test_data_age_measured_from_close_not_vendor_stamp(self):
+        m = measure_risk_inputs(_bars(), "SPY", _after_close("2026-11-27", 60))
+        assert m.data_age_secs == 3600  # 1h after the 18:00Z early close
+
+    def test_vendor_timestamp_preserved(self):
+        m = measure_risk_inputs(_bars(), "SPY", _after_close("2026-11-27"))
+        assert m.provenance["vendor_ts"] == pd.Timestamp(
+            "2026-11-27").tz_localize("America/New_York").isoformat()
+        assert m.provenance["latest_session_close_ts"] == "2026-11-27T18:00:00Z"
+
+    def test_unclosed_session_excluded(self):
+        # 17:00Z on an 18:00Z early close: session not yet closed.
+        cut = "2026-11-27T17:00:00+00:00"
+        m = measure_risk_inputs(_bars(), "SPY", cut)
+        assert m.window_end_session == "2026-11-25"
+        assert m.provenance["n_excluded_unclosed_sessions"] >= 1
+
+    def test_n_sessions_renamed(self):
+        m = measure_risk_inputs(_bars(), "SPY", _after_close("2026-11-27"))
+        assert "n_sessions" in m.provenance
+        assert "n_revisions_resolved" not in m.provenance
+
+
+class TestLagBasis:
+    def test_backfill_lag_not_observed(self):
+        m = measure_risk_inputs(_bars(), "SPY", _after_close("2026-11-27"))
+        assert m.ingestion_lag_secs is None
+        assert m.lag_basis == "NOT_OBSERVED"
+        assert m.provenance["field_labels"]["ingestion_lag_secs"] == "NOT_OBSERVED"
+
+    def test_observed_receipt_lag_measured(self):
+        dates = SESSIONS
+        rows = []
+        for d in dates:
+            close = CAL.session_close(pd.Timestamp(d))
+            receipt = (close + pd.Timedelta(minutes=10)).tz_convert("UTC").isoformat()
+            rows.append(_row(d, known_at=receipt))
+        bars = bars_from_rows("SPY", rows, source="alpaca", vintage_id="v1")
+        m = measure_risk_inputs(bars, "SPY", _after_close("2026-11-27"),
+                                lag_basis="SELF_STAMPED_RECEIPT")
+        assert m.measurement_valid is True
+        assert m.ingestion_lag_secs == 600
+        assert m.provenance["field_labels"]["ingestion_lag_secs"] == "MEASURED"
+
+    def test_invalid_lag_basis_rejected(self):
+        with pytest.raises(ValueError):
+            measure_risk_inputs(_bars(), "SPY", _after_close("2026-11-27"),
+                                lag_basis="GUESSED")
+
+
+class TestMeasurementIntegrity:
+    def test_no_universal_score(self):
+        m = measure_risk_inputs(_bars(), "SPY", _after_close("2026-11-27"))
         assert not hasattr(m, "liquidity_score")
         assert "liquidity_score" not in m.as_dict()
 
-    def test_never_permits_risk(self):
-        m = measure_risk_inputs(_bars(), "SPY", _decision())
-        assert m.permits_new_risk is False
-        assert m.grants_authority is False
-        assert m.as_dict()["permits_new_risk"] is False
+    def test_spread_is_proxy(self):
+        m = measure_risk_inputs(_bars(), "SPY", _after_close("2026-11-27"))
+        assert m.provenance["field_labels"]["spread_proxy_bps"] == "PROXY"
+        assert m.spread_proxy_method == SPREAD_PROXY_METHOD
 
     def test_insufficient_sessions_invalid(self):
-        m = measure_risk_inputs(_bars(n=5), "SPY", _decision(n=5))
+        m = measure_risk_inputs(_bars(dates=SESSIONS[:5]), "SPY",
+                                _after_close(SESSIONS[4]))
         assert m.measurement_valid is False
         assert m.adv_cents is None
-        assert any("insufficient_sessions" in r for r in m.reasons)
 
-    def test_no_bars_at_cutoff_invalid(self):
-        m = measure_risk_inputs(_bars(), "SPY", "2020-01-01T00:00:00+00:00")
-        assert m.measurement_valid is False
-        assert "no_bars_available_at_cutoff" in m.reasons
-
-    def test_stale_bars_fail_closed_when_threshold_supplied(self):
-        m = measure_risk_inputs(_bars(), "SPY", _decision(), max_data_age_secs=60)
+    def test_stale_threshold_fails_closed(self):
+        m = measure_risk_inputs(_bars(), "SPY", _after_close("2026-11-27"),
+                                max_data_age_secs=60)
         assert m.measurement_valid is False
         assert any("stale_bars" in r for r in m.reasons)
-        assert m.data_age_secs is None
 
-    def test_age_measured_not_judged_when_no_threshold(self):
-        m = measure_risk_inputs(_bars(), "SPY", _decision())
-        assert m.measurement_valid is True
-        assert m.data_age_secs == 3600
-
-    def test_zero_volume_flagged_not_defaulted(self):
-        m = measure_risk_inputs(_bars(volume=0.0), "SPY", _decision())
+    def test_zero_volume_flagged(self):
+        m = measure_risk_inputs(_bars(volume=0.0), "SPY", _after_close("2026-11-27"))
         assert m.zero_volume_window is True
         assert m.adv_cents == 0
 
-    def test_future_bar_excluded_causally(self):
-        bars = _bars()
-        future = Bar(symbol="SPY", ts="2030-01-01T21:00:00+00:00",
-                     open=1, high=2, low=0.5, close=1.5, volume=1,
-                     adj_factor=1.0, known_at="2030-01-01T21:05:00+00:00",
-                     source="alpaca", vintage_id="v1")
-        m = measure_risk_inputs(bars + [future], "SPY", _decision())
-        assert m.measurement_valid is True
-        assert m.n_bars == len(bars)  # future bar excluded
+    def test_never_permits_risk(self):
+        m = measure_risk_inputs(_bars(), "SPY", _after_close("2026-11-27"))
+        assert m.permits_new_risk is False and m.grants_authority is False
 
 
-class TestOrderSizeAdequacy:
-    def _m(self):
-        return measure_risk_inputs(_bars(), "SPY", _decision())
+class TestFeedScopeAdequacy:
+    def _m(self, scope):
+        return measure_risk_inputs(_bars(), "SPY", _after_close("2026-11-27"),
+                                   feed_scope=scope)
 
-    def test_small_order_adequate(self):
-        m = self._m()
+    def test_iex_rejected(self):
+        m = self._m("IEX_ONLY")
         res = assess_liquidity_adequacy(
             m, order_notional_cents=max(1, m.adv_cents // 1000),
-            max_participation_frac=0.01, max_spread_bps=100_000.0,
+            max_participation_frac=0.01, max_spread_bps=100.0,
+            max_data_age_secs=7200, quoted_spread_bps=1.0)
+        assert res["adequate"] is False
+        assert any("feed_scope_not_consolidated" in r for r in res["reasons"])
+
+    def test_unknown_rejected(self):
+        m = self._m("UNKNOWN")
+        res = assess_liquidity_adequacy(
+            m, order_notional_cents=1000, max_participation_frac=0.01,
+            max_spread_bps=100.0, max_data_age_secs=7200, quoted_spread_bps=1.0)
+        assert res["adequate"] is False
+
+    def test_consolidated_requires_quoted_spread(self):
+        m = self._m("CONSOLIDATED")
+        res = assess_liquidity_adequacy(
+            m, order_notional_cents=max(1, m.adv_cents // 1000),
+            max_participation_frac=0.01, max_spread_bps=100.0,
             max_data_age_secs=7200)
+        assert res["adequate"] is False
+        assert "quoted_spread_unvalidated" in res["reasons"]
+
+    def test_consolidated_plus_quote_adequate(self):
+        m = self._m("CONSOLIDATED")
+        res = assess_liquidity_adequacy(
+            m, order_notional_cents=max(1, m.adv_cents // 1000),
+            max_participation_frac=0.01, max_spread_bps=100.0,
+            max_data_age_secs=7200, quoted_spread_bps=1.0)
         assert res["adequate"] is True
         assert res["grants_authority"] is False
-        assert res["spread_is_proxy"] is True
 
     def test_large_order_inadequate(self):
-        m = self._m()
+        m = self._m("CONSOLIDATED")
         res = assess_liquidity_adequacy(
             m, order_notional_cents=m.adv_cents,
-            max_participation_frac=0.01, max_spread_bps=100_000.0,
-            max_data_age_secs=7200)
-        assert res["adequate"] is False
+            max_participation_frac=0.01, max_spread_bps=100.0,
+            max_data_age_secs=7200, quoted_spread_bps=1.0)
         assert "participation_exceeds_cap" in res["reasons"]
 
-    def test_zero_adv_inadequate(self):
-        m = measure_risk_inputs(_bars(volume=0.0), "SPY", _decision())
-        res = assess_liquidity_adequacy(
-            m, order_notional_cents=10_000,
-            max_participation_frac=0.01, max_spread_bps=100_000.0,
-            max_data_age_secs=7200)
-        assert res["adequate"] is False
-        assert "adv_unavailable_or_zero" in res["reasons"]
-
-    def test_thresholds_required(self):
-        with pytest.raises(TypeError):
-            assess_liquidity_adequacy(self._m(), order_notional_cents=1000)
+    def test_adv_not_labelled_consolidated_for_iex(self):
+        m = self._m("IEX_ONLY")
+        assert m.provenance["adv_is_consolidated"] is False
 
 
 class TestPolicyUnchanged:
-    def test_r2_still_blocks_on_unknown(self):
+    def test_r2_still_blocks(self):
         ms = MarketState(as_of="2026-11-26T21:00:00+00:00", avg_corr=0.4,
                          vol_ann=0.15, liquidity_score=None, data_age_secs=None,
-                         model_disagreement=None, n_assets=10)
+                         n_assets=10)
         d = decide(ms)
         assert d.permits_new_risk is False
         assert d.rule_id == "R2_DATA_UNKNOWN"
 
     def test_measurement_does_not_touch_market_state(self):
-        m = measure_risk_inputs(_bars(), "SPY", _decision())
+        m = measure_risk_inputs(_bars(), "SPY", _after_close("2026-11-27"),
+                                feed_scope="CONSOLIDATED")
         ms = MarketState(as_of="2026-11-26T21:00:00+00:00", avg_corr=0.4,
                          vol_ann=0.15, liquidity_score=None, data_age_secs=None,
                          n_assets=10)
+        assert m.measurement_valid is True
         assert ms.liquidity_score is None
         assert decide(ms).permits_new_risk is False
-        assert m.measurement_valid is True

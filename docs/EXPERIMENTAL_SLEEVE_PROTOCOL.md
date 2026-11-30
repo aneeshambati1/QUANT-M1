@@ -31,15 +31,18 @@ capital. No leverage, no shorts, no live capital. Risk Kernel remains final auth
 |----|-----------|----------|------------------|------|
 | H1=T1 | Sector/cross-asset relative-strength rotation adds net marginal Sharpe in persistent low-vol uptrends | 0 explore / 1 confirm | Coarse falsification only | net Sharpe<=0 or friction>gross edge |
 | H2=T2 | Volatility-normalized breakout continuation (3-5d) | 1 | NO (needs OHLCV/volume) | false-breakout stop rate>60% or net edge<0 at 2x spread |
-| H3=T3 | Liquidity-shock short-term reversal (1-5d) | 1 | NO (needs spread/liquidity + event veto) | gap slippage erases expectancy |
+| H3=T3 | Liquidity-shock short-term reversal (1-5d), spread<=max_spread_bps | 1 | NO (needs spread/liquidity + event veto) | gap slippage erases expectancy |
 | H4=T4 | Defensive vol-state timing reduces drawdown at lower cost than chasing | 0 explore / 1 confirm | Coarse falsification only | lags simple vol-targeting or fails 2022 fold |
 T5/T6 remain disabled (Tier-2/3 PIT required).
 
 ## 4. Validation
 - Purged walk-forward, embargo >= holding period, >=3 folds, fold-by-fold reporting.
 - Stationary block bootstrap (Politis-Romano) + HAC bandwidth >= holding period.
-- Cost base 10bp round-trip; stress 20bp + 2-3x stop slippage + opening-gap model.
-- Hurdle: beat the repo's chase-top3 326bp/yr friction benchmark NET.
+- COST UNITS (never mix): per ONE-WAY leg base 10bp => 20bp round-trip, 40bp 4-leg.
+  Stress 2x-3x per-leg + 2-3x stop slippage + opening-gap model.
+- HURDLE: net INCREMENTAL utility vs a matched Core-only counterfactual after the
+  candidate's OWN costs + switching + idle-cash drag. NOT "beat 326bp/yr" (that is
+  another policy's historical cost, not an alpha hurdle for every candidate).
 - Tier-0 results labelled PROVISIONAL_EXPLORATORY; never confirmatory.
 
 ## 5. Learning
@@ -48,7 +51,9 @@ T5/T6 remain disabled (Tier-2/3 PIT required).
 
 ## 6. Graduation B->C (paper-only; ALL required)
 - Tier-1 OHLCV minimum (Tier-2/3 for event sleeves).
-- >=60 independent non-overlapping matured episodes across >=2 volatility regimes.
+- >=60 independent non-overlapping matured episodes across >=2 volatility regimes,
+  AND a pre-declared minimum-detectable-effect / power calculation (60 is a policy
+  floor, not proof of statistical power).
 - Lower 90% stationary-bootstrap bound of net incremental Sharpe > 0; point-estimate
   net OOS Sharpe > 1.0; survives 2x cost stress.
 - PBO < 0.20 and DSR >= 0.95 as PRE-REGISTERED thresholds (weak power on short
@@ -61,12 +66,14 @@ T5/T6 remain disabled (Tier-2/3 PIT required).
 - Net attribution <= 0 after >=30 matured episodes with upper-90% bootstrap CI < 0.
 - Turnover > pre-registered cap * 1.25, or whipsaw rate above ceiling.
 - Any lookahead, fill-before-decision, or reserve-floor breach.
+- An underpowered insignificant sample is INCONCLUSIVE, not auto-dead, not promoted.
 
 ## 8. Owner's dynamics as RESEARCH VARIABLES (virtual only)
 - 70/30->60/40->80/20 weighting simulated INSIDE the virtual ledger; never a capital rule.
-- Exits pre-registered: time stop + volatility-normalized thesis-break + portfolio DD stop.
+- Exits pre-registered: time stop + volatility-normalized thesis-break (explicit
+  vol_unit) + portfolio DD stop.
 - Rotation via rotation.py: settled cash -> enabled bridge -> minimal-cost Core trims;
-  4-leg net-edge hurdle + hysteresis; no same-day unsettled reuse.
+  explicit 4-leg toll + hysteresis (now implemented); no same-day unsettled reuse.
 
 ## 9. Do NOT
 - Add strategies because they worked historically; vary real capital split by backtest;

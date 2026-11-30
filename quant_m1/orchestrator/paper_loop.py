@@ -7,6 +7,11 @@ supplied, predictive tracker updates wait for a complete future horizon.
 Legacy callers that supply no outcome_queue retain the historical callback and
 immediate leave-one-out behavior.
 
+Batch 1: pending outcomes carry the prediction-time regime. When an optional
+AdaptiveFamilyWeights and model->family map are supplied, ONLY matured records
+update adaptive statistics, under the regime persisted at prediction time and
+deduplicated by observation id. This grants no authority and routes no orders.
+
 RESEARCH / PAPER ONLY. No live transport and no real-capital deployment.
 """
 from __future__ import annotations
@@ -75,13 +80,15 @@ class PaperSessionReport:
     attributed: list
     pending: list = field(default_factory=list)
     matured: list = field(default_factory=list)
+    adaptive_updated: list = field(default_factory=list)
 
     def as_dict(self) -> dict:
         return {"step": self.step.as_dict(),
                 "contributions": dict(self.contributions),
                 "attributed": list(self.attributed),
                 "pending": list(self.pending),
-                "matured": copy.deepcopy(self.matured)}
+                "matured": copy.deepcopy(self.matured),
+                "adaptive_updated": list(self.adaptive_updated)}
 
 def _cash_equivalent(ledger) -> int:
     return ledger.state.cash_settled + ledger.state.receivable_total()
@@ -325,15 +332,35 @@ def _observation_id(model_id, decision_as_of, fill_trade_date, horizon_days) -> 
                          sort_keys=True, separators=(",", ":"))
     return hashlib.sha256(payload.encode("utf-8")).hexdigest()
 
-def _apply_matured(trackers: Mapping, matured: list) -> list:
+def _apply_matured(trackers: Mapping, matured: list, *,
+                   adaptive=None, model_family_map: Optional[Mapping] = None,
+                   adaptive_as_of: Optional[str] = None) -> tuple[list, list]:
+    """Update trackers from matured records; optionally update adaptive stats.
+
+    Adaptive learning uses ONLY matured records, the persisted prediction-time
+    regime, and the stable observation id for deduplication. It never grants
+    authority. Returns (tracker_updated, adaptive_updated).
+    """
     updated = []
+    adaptive_updated = []
     for rec in matured:
         tracker = trackers.get(rec["model_id"])
-        if tracker is None:
-            continue
-        tracker.update(rec["value"], horizon_days=rec["horizon_days"])
-        updated.append(rec["model_id"])
-    return updated
+        if tracker is not None:
+            tracker.update(rec["value"], horizon_days=rec["horizon_days"])
+            updated.append(rec["model_id"])
+        if adaptive is not None and model_family_map:
+            family = model_family_map.get(rec["model_id"])
+            if family is not None:
+                accepted = adaptive.update_from_observation(
+                    regime=rec.get("prediction_regime", "unknown"),
+                    family=family,
+                    value=rec["value"],
+                    as_of=adaptive_as_of,
+                    observation_id=rec["obs_id"],
+                )
+                if accepted:
+                    adaptive_updated.append(rec["model_id"])
+    return updated, adaptive_updated
 
 def _legacy_loo(sx, start, market_state, trackers, forecasts, step, *,
                 new_trade_date, new_mark_wall, new_marks, allocator,
@@ -365,7 +392,10 @@ def run_paper_session(sx, market_state, trackers, forecasts, *, new_trade_date,
                       outcome_queue: Optional[MaturityQueue] = None,
                       outcome_store_path: Optional[str] = None,
                       execution_as_of: Optional[str] = None,
-                      execution_price_source: str = "session_marks"):
+                      execution_price_source: str = "session_marks",
+                      adaptive=None,
+                      model_family_map: Optional[Mapping] = None,
+                      adaptive_as_of: Optional[str] = None):
     """Run one paper session; optionally record delayed paired outcomes.
 
     With outcome_queue, each active model is compared against a book rebuilt
@@ -376,21 +406,29 @@ def run_paper_session(sx, market_state, trackers, forecasts, *, new_trade_date,
     The queue receives the caller's execution_as_of verbatim. When the caller
     supplies none, the queue stores None rather than inventing an execution
     time from the decision cutoff.
+
+    Batch 1: pending records persist the prediction-time regime
+    (market_state.regime). When adaptive + model_family_map are supplied, only
+    matured records update adaptive statistics under that persisted regime.
     """
     if outcome_queue is not None and outcome_store_path is None:
         raise ValueError("outcome_store_path is required with outcome_queue")
 
     ledger = sx["ledger"]
     start = _capture_start(sx)
+    prediction_regime = getattr(getattr(market_state, "regime", None), "value", "unknown")
 
     if outcome_queue is not None:
         matured_before = outcome_queue.mature(new_trade_date, new_marks)
-        attributed = _apply_matured(trackers, matured_before)
+        attributed, adaptive_updated = _apply_matured(
+            trackers, matured_before, adaptive=adaptive,
+            model_family_map=model_family_map, adaptive_as_of=adaptive_as_of)
         if matured_before:
             outcome_queue.save(outcome_store_path)
     else:
         matured_before = []
         attributed = []
+        adaptive_updated = []
 
     step = run_paper_step(
         sx, market_state, trackers, forecasts, new_trade_date=new_trade_date,
@@ -405,7 +443,8 @@ def run_paper_session(sx, market_state, trackers, forecasts, *, new_trade_date,
     if not attribute or step.blocked or step.starting_nav <= 0:
         return PaperSessionReport(step=step, contributions=contributions,
                                   attributed=attributed, pending=pending,
-                                  matured=matured_before)
+                                  matured=matured_before,
+                                  adaptive_updated=adaptive_updated)
 
     if outcome_queue is None:
         contributions = _legacy_loo(
@@ -419,12 +458,14 @@ def run_paper_session(sx, market_state, trackers, forecasts, *, new_trade_date,
             apply_realized(trackers, contributions, horizon_days=1)
             attributed.extend(contributions)
         return PaperSessionReport(step=step, contributions=contributions,
-                                  attributed=attributed)
+                                  attributed=attributed,
+                                  adaptive_updated=adaptive_updated)
 
     if not _clean_start(ledger):
         step.predictive_status = "invalid_active_working_state"
         return PaperSessionReport(step=step, contributions={},
-                                  attributed=attributed, matured=matured_before)
+                                  attributed=attributed, matured=matured_before,
+                                  adaptive_updated=adaptive_updated)
 
     active = [name for name, t in trackers.items() if getattr(t, "eligible", False)]
 
@@ -456,7 +497,8 @@ def run_paper_session(sx, market_state, trackers, forecasts, *, new_trade_date,
                 without_book=_book_state(shadow["ledger"]),
                 starting_nav_cents=step.starting_nav,
                 entry_marks=dict(new_marks),
-                price_source=execution_price_source)
+                price_source=execution_price_source,
+                prediction_regime=prediction_regime)
             if recorded:
                 pending.append(obs_id)
         finally:
@@ -470,13 +512,15 @@ def run_paper_session(sx, market_state, trackers, forecasts, *, new_trade_date,
 
     return PaperSessionReport(step=step, contributions=contributions,
                               attributed=attributed, pending=pending,
-                              matured=matured_before)
+                              matured=matured_before,
+                              adaptive_updated=adaptive_updated)
 
 def run_paper_sessions(sx, sessions, trackers, *, allocator, min_trade_bps=10,
                        cost_bps=10, attribute=True,
                        outcome_queue: Optional[MaturityQueue] = None,
                        outcome_store_path: Optional[str] = None,
-                       execution_price_source: str = "session_marks"):
+                       execution_price_source: str = "session_marks",
+                       adaptive=None, model_family_map: Optional[Mapping] = None):
     reports = []
     for (market_state, forecasts, date, wall, marks) in sessions:
         rep = run_paper_session(
@@ -484,7 +528,8 @@ def run_paper_sessions(sx, sessions, trackers, *, allocator, min_trade_bps=10,
             new_mark_wall=wall, new_marks=marks, allocator=allocator,
             min_trade_bps=min_trade_bps, cost_bps=cost_bps, attribute=attribute,
             outcome_queue=outcome_queue, outcome_store_path=outcome_store_path,
-            execution_price_source=execution_price_source)
+            execution_price_source=execution_price_source,
+            adaptive=adaptive, model_family_map=model_family_map)
         reports.append(rep)
         if rep.step.blocked:
             break

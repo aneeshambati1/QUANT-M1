@@ -55,14 +55,14 @@ def stress_covariance(
     Steps:
       1. Extract vols and correlation from input cov.
       2. Blend correlation toward constant target_corr (blend in [0,1]).
-      3. Scale vols by vol_multiplier (>= 1 for stress; <1 allowed but unusual).
+      3. Scale vols by vol_multiplier (>0).
       4. Reconstruct covariance; apply eigenvalue floor -> guaranteed PSD.
 
     target_corr in [-1, 1]; for small asset counts the constant-correlation
     matrix may be indefinite, so the eigenvalue floor is essential. blend=0
     returns the original (floored) covariance; blend=1 full constant-corr target.
     """
-    C = _validate_cov(C)
+    C = _validate_cov(cov)
     n = C.shape[0]
     if isinstance(target_corr, bool) or not isinstance(target_corr, (int, float)) or not -1.0 <= target_corr <= 1.0:
         raise ValueError("target_corr must be in [-1, 1]")

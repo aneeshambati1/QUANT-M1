@@ -2,24 +2,26 @@
 from __future__ import annotations
 
 import json
-from dataclasses import dataclass
 
 import numpy as np
 import pandas as pd
 import pytest
 
 from quant_m1.research.night_workflow import run_night_workflow, WorkflowReport
-from quant_m1.data.loader import PricePanel, content_hash
+from quant_m1.data.loader import panel_from_frame
 
 
 def _panel(pit=True):
     idx = pd.bdate_range("2020-01-01", periods=120, tz="UTC")
     syms = ["SPY", "QQQ", "TLT"]
-    px = 100 * np.cumprod(1 + np.random.default_rng(1).normal(0.0005, 0.01, (120, 3)), axis=0)
+    px = 100 * np.cumprod(
+        1 + np.random.default_rng(1).normal(0.0005, 0.01, (120, 3)), axis=0
+    )
     close = pd.DataFrame(px, index=idx, columns=syms)
-    h = content_hash(close)
-    return PricePanel(close=close, source="synthetic", vintage="v1",
-                      content_hash=h, pit=pit)
+    return panel_from_frame(
+        close, source="synthetic", vintage="v1", pit=pit,
+        label="synthetic structural test panel",
+    )
 
 
 def _candidate_payload(cid="exp.wf.momentum"):
@@ -101,7 +103,6 @@ class TestWorkflow:
         assert rep.n_candidates == 0
         assert rep.n_submitted == 0
         assert any("proposer" in f for f in rep.provider_failures)
-        # Workflow still completes (no crash).
         assert rep.halted_reason is None
 
     def test_preregister_and_experiment_gating(self, tmp_path):
@@ -165,5 +166,4 @@ class TestWorkflow:
             panel=_panel(), client=_good_client,
             now_utc="2026-11-26T21:00:00+00:00", commit_sha="abc1234",
         )
-        # Panel is PIT but may be stale vs now_utc; screen produces a status.
         assert rep.morning_screen_status is not None

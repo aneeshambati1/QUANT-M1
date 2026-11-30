@@ -12,6 +12,11 @@ AdaptiveFamilyWeights and model->family map are supplied, ONLY matured records
 update adaptive statistics, under the regime persisted at prediction time and
 deduplicated by observation id. This grants no authority and routes no orders.
 
+Maturity timing fix: an outcome that matures at the current session's close is
+applied to trackers/adaptive AFTER the current step's decision, so it can only
+influence the NEXT decision, never the decision whose execution uses that same
+close. The maturity calculation itself is unchanged.
+
 RESEARCH / PAPER ONLY. No live transport and no real-capital deployment.
 """
 from __future__ import annotations
@@ -410,6 +415,11 @@ def run_paper_session(sx, market_state, trackers, forecasts, *, new_trade_date,
     Batch 1: pending records persist the prediction-time regime
     (market_state.regime). When adaptive + model_family_map are supplied, only
     matured records update adaptive statistics under that persisted regime.
+
+    Maturity timing fix: outcomes maturing at this session are computed here
+    but applied to trackers/adaptive AFTER run_paper_step, so they influence
+    only the NEXT decision, never the current one whose execution uses the
+    same close.
     """
     if outcome_queue is not None and outcome_store_path is None:
         raise ValueError("outcome_store_path is required with outcome_queue")
@@ -418,17 +428,13 @@ def run_paper_session(sx, market_state, trackers, forecasts, *, new_trade_date,
     start = _capture_start(sx)
     prediction_regime = getattr(getattr(market_state, "regime", None), "value", "unknown")
 
+    # Compute maturation now, but DEFER applying it until after the step.
     if outcome_queue is not None:
         matured_before = outcome_queue.mature(new_trade_date, new_marks)
-        attributed, adaptive_updated = _apply_matured(
-            trackers, matured_before, adaptive=adaptive,
-            model_family_map=model_family_map, adaptive_as_of=adaptive_as_of)
         if matured_before:
             outcome_queue.save(outcome_store_path)
     else:
         matured_before = []
-        attributed = []
-        adaptive_updated = []
 
     step = run_paper_step(
         sx, market_state, trackers, forecasts, new_trade_date=new_trade_date,
@@ -436,6 +442,11 @@ def run_paper_session(sx, market_state, trackers, forecasts, *, new_trade_date,
         min_trade_bps=min_trade_bps, cost_bps=cost_bps,
         outcome_queue=outcome_queue, execution_as_of=execution_as_of,
         execution_price_source=execution_price_source)
+
+    # Apply matured outcomes AFTER the current decision (next-session effect).
+    attributed, adaptive_updated = _apply_matured(
+        trackers, matured_before, adaptive=adaptive,
+        model_family_map=model_family_map, adaptive_as_of=adaptive_as_of)
 
     contributions: dict = {}
     pending: list = []

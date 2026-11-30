@@ -108,8 +108,14 @@ class TestSessionCloseTiming:
         assert m.provenance["latest_session_close_ts"] == "2026-11-27T18:00:00Z"
 
     def test_unclosed_session_excluded(self):
-        cut = "2026-11-27T17:00:00+00:00"
-        m = measure_risk_inputs(_bars(), "SPY", cut)
+        # Construct a partial/intraday bar for 2026-11-27 that is KNOWN before
+        # the cutoff (known_at 16:00Z) but whose session has NOT yet closed
+        # (close 18:00Z). At cut 17:00Z it passes the availability filter yet
+        # must be excluded by the session-close check.
+        rows = [_row(d) for d in SESSIONS if d != "2026-11-27"]
+        rows.append(_row("2026-11-27", known_at="2026-11-27T16:00:00+00:00"))
+        bars = bars_from_rows("SPY", rows, source="alpaca", vintage_id="v1")
+        m = measure_risk_inputs(bars, "SPY", "2026-11-27T17:00:00+00:00")
         assert m.window_end_session == "2026-11-25"
         assert m.provenance["n_excluded_unclosed_sessions"] >= 1
 

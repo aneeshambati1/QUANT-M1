@@ -18,6 +18,14 @@ Methodology repairs:
   - PBO is computed across genuine strategy CANDIDATES (conditional vs
     unconditional variants), never across cost scenarios.
 
+Diagnostic-integrity repairs:
+  - DSR is NOT computed unless the caller DECLARES the cumulative trial count.
+    An undeclared count yields dsr={"valid": False, ...} and
+    diagnostics_complete=False, never an under-deflated number.
+  - A PBO failure is surfaced (pbo_status/pbo_error), never silently dropped.
+  Because this tool never grants authority, incomplete diagnostics cannot
+  authorize anything; they are marked so a reader cannot mistake them for a pass.
+
 RESEARCH / PAPER ONLY. Grants no authority. Routes no orders.
 """
 from __future__ import annotations
@@ -101,6 +109,10 @@ class FalsificationReport:
     verdict: str
     core_counterfactual_sharpe: float = 0.0
     incremental_sharpe_net: float = 0.0
+    n_trials_declared: Optional[int] = None
+    pbo_status: str = "not_computed"
+    pbo_error: Optional[str] = None
+    diagnostics_complete: bool = False
     grants_authority: bool = False
 
     def as_dict(self) -> dict:
@@ -113,6 +125,10 @@ class FalsificationReport:
             "pbo": self.pbo, "verdict": self.verdict,
             "core_counterfactual_sharpe": self.core_counterfactual_sharpe,
             "incremental_sharpe_net": self.incremental_sharpe_net,
+            "n_trials_declared": self.n_trials_declared,
+            "pbo_status": self.pbo_status,
+            "pbo_error": self.pbo_error,
+            "diagnostics_complete": self.diagnostics_complete,
             "grants_authority": False,
         }
 
@@ -218,13 +234,21 @@ def _net_returns(gross: np.ndarray, turnover: np.ndarray,
 
 def falsify(hypothesis: str, close: pd.DataFrame, *,
             cost_bps_per_leg: float = 10.0, n_folds: int = 3,
-            n_trials: int = 4, seed: int = 0) -> FalsificationReport:
+            n_trials: Optional[int] = None, seed: int = 0) -> FalsificationReport:
     """Run coarse falsification for 'T1' or 'T4'. Never graduates.
 
     Hurdle: net incremental Sharpe vs an equal-weight Core-only counterfactual.
-    PBO is computed across genuine candidates (conditional vs unconditional),
-    not across cost scenarios.
+    PBO is computed across genuine candidates (conditional vs unconditional).
+
+    n_trials is the CUMULATIVE search count. If omitted, DSR is NOT computed and
+    diagnostics_complete=False — an undeclared count must never produce an
+    under-deflated Sharpe statistic.
     """
+    if n_trials is not None and (
+        isinstance(n_trials, bool) or not isinstance(n_trials, int) or n_trials < 1
+    ):
+        raise ValueError("n_trials must be an integer >= 1 or None")
+
     if hypothesis == "T1":
         w_cond = _t1_weights(close, conditional=True)
         w_uncond = _t1_weights(close, conditional=False)
@@ -243,7 +267,6 @@ def falsify(hypothesis: str, close: pd.DataFrame, *,
     gross_u, turn_u = _weight_path_returns(c, w_uncond)
     core_gross, _ = _weight_path_returns(c, _core_weights(close))
 
-    # Align all series to the common warm-up start.
     gross_c, turn_c = gross_c[start:], turn_c[start:]
     gross_u, turn_u = gross_u[start:], turn_u[start:]
     core_gross = core_gross[start:]
@@ -260,7 +283,7 @@ def falsify(hypothesis: str, close: pd.DataFrame, *,
         }
     net_1x = _net_returns(gross_c, turn_c, cost_bps_per_leg, 1.0)
     core_sharpe = _sharpe_ann(core_gross)
-    incremental = net_1x - core_gross  # daily incremental vs Core-only
+    incremental = net_1x - core_gross
 
     folds = purged_walk_forward(n, n_folds, horizon, embargo=horizon)
     fold_sharpes = [_sharpe_ann(incremental[te]) for _, te in folds]
@@ -268,21 +291,30 @@ def falsify(hypothesis: str, close: pd.DataFrame, *,
 
     skew = float(pd.Series(incremental).skew())
     kurt = float(pd.Series(incremental).kurtosis() + 3.0)
-    dsr = deflated_sharpe(_sharpe_ann(incremental), n_obs=n, n_trials=n_trials,
-                          skew=skew, kurtosis_raw=kurt)
+    if n_trials is None:
+        dsr = {"valid": False, "reason": "n_trials_not_declared",
+               "note": "Cumulative search count undeclared; DSR withheld."}
+    else:
+        dsr = deflated_sharpe(_sharpe_ann(incremental), n_obs=n, n_trials=n_trials,
+                              skew=skew, kurtosis_raw=kurt)
+        dsr = {"valid": True, **dsr}
 
-    # PBO across genuine strategy candidates (conditional vs unconditional),
-    # both net of actual turnover costs. NOT across cost scenarios.
+    # PBO across genuine strategy candidates. Failures are SURFACED, not dropped.
     pbo = None
+    pbo_status = "not_computed"
+    pbo_error: Optional[str] = None
     try:
         pbo = pbo_cscv(
             {"conditional": net_1x,
              "unconditional": _net_returns(gross_u, turn_u, cost_bps_per_leg, 1.0)},
             n_groups=6, label_horizon=horizon, embargo=horizon)
-    except Exception:
-        pbo = None
+        pbo_status = "ok"
+    except Exception as exc:
+        pbo_status = "error"
+        pbo_error = f"{type(exc).__name__}:{exc}"
 
-    # Verdict: coarse kill if incremental net Sharpe <= 0 OR lower CI <= 0.
+    diagnostics_complete = bool(dsr.get("valid")) and pbo_status == "ok"
+
     killed = (_sharpe_ann(incremental) <= 0.0) or (ci[0] <= 0.0)
     verdict = "KILLED_COARSE" if killed else "INCONCLUSIVE_NOT_GRADUATED"
 
@@ -294,4 +326,7 @@ def falsify(hypothesis: str, close: pd.DataFrame, *,
         verdict=verdict,
         core_counterfactual_sharpe=core_sharpe,
         incremental_sharpe_net=_sharpe_ann(incremental),
+        n_trials_declared=n_trials,
+        pbo_status=pbo_status, pbo_error=pbo_error,
+        diagnostics_complete=diagnostics_complete,
     )

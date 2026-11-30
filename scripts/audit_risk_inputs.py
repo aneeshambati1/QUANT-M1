@@ -2,18 +2,14 @@
 """Stage 2 audit: measure risk inputs on real OHLCV. NO POLICY/AUTHORITY CHANGE.
 
 Fetches daily bars (Alpaca), builds validated pit.Bar objects, runs
-measure_risk_inputs, and prints a provenance/validity report. It does NOT
-modify MarketState, does NOT touch R2_DATA_UNKNOWN, does NOT assess adequacy
-(that requires pre-registered thresholds in Stage 3), and grants no authority.
+measure_risk_inputs with EXPLICIT feed scope and lag basis, and prints a
+provenance/validity report. Does NOT modify MarketState or R2_DATA_UNKNOWN,
+does NOT assess adequacy, and grants no authority.
 
-Honest disclosures emitted in the report:
-  - Single-venue feed volume is NOT consolidated-tape volume; ADV may be biased.
-    Verify your Alpaca entitlement (IEX vs SIP) before trusting liquidity numbers.
-  - known_at is SELF-STAMPED receipt time, not vendor availability time;
-    availability_lag_secs is therefore NOT a vendor-latency measurement.
-  - High-low spread is a Corwin-Schultz PROXY, never a quoted spread.
+Disclosures: single-venue volume is not consolidated; backfill known_at is
+self-stamped so ingestion lag is NOT_OBSERVED; high-low spread is a PROXY.
 
-RESEARCH / PAPER ONLY. Requires ALPACA_API_KEY / ALPACA_SECRET_KEY for --live.
+RESEARCH / PAPER ONLY. Requires ALPACA_API_KEY / ALPACA_SECRET_KEY.
 """
 from __future__ import annotations
 
@@ -31,11 +27,12 @@ from quant_m1.data.risk_inputs import bars_from_rows, measure_risk_inputs
 CAVEATS = (
     "Single-venue feed volume is not consolidated-tape volume; ADV may be biased. "
     "Verify your Alpaca data entitlement (IEX vs SIP).",
-    "known_at is self-stamped receipt time, not vendor availability time; "
-    "availability_lag_secs is NOT vendor latency.",
+    "Backfill known_at is self-stamped receipt time; ingestion lag is NOT_OBSERVED.",
     "High-low spread is a Corwin-Schultz PROXY, not a quoted spread.",
     "Measurement only: R2_DATA_UNKNOWN unchanged; no MarketState or policy change.",
 )
+
+_FEED_SCOPE = {"iex": "IEX_ONLY", "sip": "CONSOLIDATED"}
 
 
 def _now() -> str:
@@ -49,12 +46,15 @@ def build_audit_report(
     feed: str,
     adjustment: str,
     known_at_basis: str = "self_stamped_receipt",
+    lag_basis: str = "NOT_OBSERVED",
     adv_window: int = 20,
     spread_window: int = 20,
     min_sessions: int = 20,
     max_data_age_secs: Optional[int] = None,
+    calendar_name: str = "XNYS",
 ) -> dict:
     """Pure report builder (offline-testable). Measurement only, no permission."""
+    feed_scope = _FEED_SCOPE.get(feed, "UNKNOWN")
     per: dict = {}
     n_valid = 0
     for sym in sorted(bars_by_symbol):
@@ -62,6 +62,8 @@ def build_audit_report(
             bars_by_symbol[sym], sym, decision_ts,
             adv_window=adv_window, spread_window=spread_window,
             min_sessions=min_sessions, max_data_age_secs=max_data_age_secs,
+            calendar_name=calendar_name, feed_scope=feed_scope,
+            lag_basis=lag_basis,
         )
         per[sym] = m.as_dict()
         if m.measurement_valid:
@@ -70,8 +72,10 @@ def build_audit_report(
         "stage": "2_measurement_audit",
         "decision_ts": decision_ts,
         "feed": feed,
+        "feed_scope": feed_scope,
         "adjustment": adjustment,
         "known_at_basis": known_at_basis,
+        "lag_basis": lag_basis,
         "availability_lag_is_vendor_latency": False,
         "caveats": list(CAVEATS),
         "n_symbols": len(per),
@@ -88,9 +92,8 @@ def fetch_alpaca_bars(symbols, start: str, end: str, *, feed: str = "iex",
                       adjustment: str = "raw"):
     """Network fetch. Version-sensitive adapter; NOT exercised by unit tests.
 
-    RAW adjustment is used deliberately: liquidity/spread measurement needs the
-    actual quoted price levels, not back-adjusted total-return levels.
-    Returns (rows_by_symbol, received_at).
+    RAW adjustment is deliberate: liquidity/spread measurement needs actual
+    quoted price levels, not back-adjusted total-return levels.
     """
     from alpaca.data.historical import StockHistoricalDataClient
     from alpaca.data.requests import StockBarsRequest
@@ -134,8 +137,10 @@ def main() -> None:
     ap.add_argument("--adv-window", type=int, default=20)
     ap.add_argument("--min-sessions", type=int, default=20)
     ap.add_argument("--max-data-age-secs", type=int, default=None)
-    ap.add_argument("--archive", default=None,
-                    help="optional drift-safe close archive path")
+    ap.add_argument("--lag-basis", default="NOT_OBSERVED",
+                    choices=["NOT_OBSERVED", "SELF_STAMPED_RECEIPT",
+                             "VENDOR_PUBLICATION"])
+    ap.add_argument("--archive", default=None)
     ap.add_argument("--json-out", default=None)
     args = ap.parse_args()
 
@@ -154,8 +159,8 @@ def main() -> None:
     decision_ts = args.decision_ts or received
     report = build_audit_report(
         bars_by_sym, decision_ts, feed=args.feed, adjustment=args.adjustment,
-        adv_window=args.adv_window, min_sessions=args.min_sessions,
-        max_data_age_secs=args.max_data_age_secs)
+        lag_basis=args.lag_basis, adv_window=args.adv_window,
+        min_sessions=args.min_sessions, max_data_age_secs=args.max_data_age_secs)
 
     if args.archive:
         from quant_m1.data.multi_source import MultiSourceArchive
@@ -163,8 +168,7 @@ def main() -> None:
         counts = {"NEW": 0, "UNCHANGED": 0, "DRIFT": 0}
         for sym, rows in rows_by_sym.items():
             for r in rows:
-                d = r["ts"][:10]
-                counts[arch.ingest(sym, d, f"alpaca:{args.feed}",
+                counts[arch.ingest(sym, r["ts"][:10], f"alpaca:{args.feed}",
                                    r["close"], received)] += 1
         report["archive_counts"] = counts
 

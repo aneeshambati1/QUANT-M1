@@ -17,6 +17,12 @@ applied to trackers/adaptive AFTER the current step's decision, so it can only
 influence the NEXT decision, never the decision whose execution uses that same
 close. The maturity calculation itself is unchanged.
 
+Evidence-validity fix: a paired observation is recorded ONLY when at least one
+side of the pair produced a broker-confirmed fill. An empty pair (neither book
+filled) carries no execution information and must never create an observation,
+because it would inflate the observation count toward probation/eligibility
+without any actual traded evidence.
+
 RESEARCH / PAPER ONLY. No live transport and no real-capital deployment.
 """
 from __future__ import annotations
@@ -420,6 +426,10 @@ def run_paper_session(sx, market_state, trackers, forecasts, *, new_trade_date,
     but applied to trackers/adaptive AFTER run_paper_step, so they influence
     only the NEXT decision, never the current one whose execution uses the
     same close.
+
+    Evidence-validity fix: a pair in which NEITHER book produced a confirmed
+    fill is skipped. No observation is created, so the observation count can
+    never be inflated by sessions with no traded evidence.
     """
     if outcome_queue is not None and outcome_store_path is None:
         raise ValueError("outcome_store_path is required with outcome_queue")
@@ -498,6 +508,10 @@ def run_paper_session(sx, market_state, trackers, forecasts, *, new_trade_date,
                 outcome_queue=outcome_queue, execution_as_of=execution_as_of,
                 execution_price_source=execution_price_source)
             if sh.blocked:
+                continue
+            # EVIDENCE VALIDITY: an empty pair carries no execution information.
+            # Neither book filled -> no observation may be created.
+            if step.filled_orders == 0 and sh.filled_orders == 0:
                 continue
             recorded = outcome_queue.record_pending(
                 obs_id=obs_id, model_id=model_id,

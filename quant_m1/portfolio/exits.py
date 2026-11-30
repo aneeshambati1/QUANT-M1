@@ -17,6 +17,10 @@ Stops are evaluated at EXECUTABLE prices. A close-only dataset cannot model
 intraday stops accurately; this module flags that limitation explicitly and
 never claims intraday precision from close data.
 
+Volatility unit is EXPLICIT via vol_unit ("per_session" default, or
+"annualized", converted by /sqrt(252)). The trailing multiplier is a
+volatility multiple (field name retained for backward compatibility).
+
 This module grants no authority and routes no orders. The Risk Kernel remains
 final. All money integer cents; weights/fractions float.
 """
@@ -27,6 +31,7 @@ from dataclasses import dataclass, field
 from enum import Enum
 from typing import Optional
 
+TRADING_DAYS = 252
 
 def _finite(value: object) -> bool:
     return (
@@ -35,10 +40,8 @@ def _finite(value: object) -> bool:
         and math.isfinite(value)
     )
 
-
 def _is_int(value: object) -> bool:
     return isinstance(value, int) and not isinstance(value, bool)
-
 
 class ExitReason(Enum):
     HOLD = "hold"
@@ -49,24 +52,26 @@ class ExitReason(Enum):
     HARD_HORIZON = "hard_horizon"
     ROTATION = "rotation"
 
-
 @dataclass(frozen=True)
 class PositionState:
     """Persisted per-position exit context.
 
     entry_price_cents / current_price_cents / highest_mark_cents: integer cents.
-    entry_vol: annualized or per-session vol at entry (float >= 0).
+    entry_vol: volatility at entry (float >= 0); unit declared by vol_unit.
     expected_remaining_return: conditional expected gross return over the
         REMAINING horizon (float). None -> unknown (fail-closed to exit review).
     remaining_cost_frac: estimated cost to exit now (fraction).
     sessions_held / hard_max_sessions: integer session counts.
     thesis_valid: bool; invalidated_flag: bool.
     risk_breached: bool (set by upstream risk evaluation).
-    trailing_atr_multiple: volatility-scaled trailing distance multiplier.
+    trailing_atr_multiple: volatility-scaled trailing distance multiplier
+        (applied to per-session volatility, not to an ATR estimate).
     redeploy_utility: net utility of best alternative after switching costs
         (float); None if no alternative.
     price_is_close_only: True when only close data is available (limits stop
         fidelity).
+    vol_unit: "per_session" (default) or "annualized"; annualized is converted
+        to per-session by /sqrt(TRADING_DAYS) before any stop-distance use.
     """
     strategy_id: str
     symbol: str
@@ -84,6 +89,7 @@ class PositionState:
     trailing_atr_multiple: float = 3.0
     redeploy_utility: Optional[float] = None
     price_is_close_only: bool = True
+    vol_unit: str = "per_session"
 
     def __post_init__(self) -> None:
         if not isinstance(self.strategy_id, str) or not self.strategy_id:
@@ -98,6 +104,8 @@ class PositionState:
             raise ValueError("highest_mark_cents must be >= current_price_cents")
         if not _finite(self.entry_vol) or self.entry_vol < 0:
             raise ValueError("entry_vol must be finite >= 0")
+        if self.vol_unit not in ("per_session", "annualized"):
+            raise ValueError("vol_unit must be 'per_session' or 'annualized'")
         if self.expected_remaining_return is not None and not _finite(self.expected_remaining_return):
             raise ValueError("expected_remaining_return must be finite or None")
         if not _finite(self.remaining_cost_frac) or self.remaining_cost_frac < 0:
@@ -114,6 +122,11 @@ class PositionState:
         if self.redeploy_utility is not None and not _finite(self.redeploy_utility):
             raise ValueError("redeploy_utility must be finite or None")
 
+    def per_session_vol(self) -> float:
+        """Single consistent volatility unit: per-session realized volatility."""
+        if self.vol_unit == "annualized":
+            return self.entry_vol / math.sqrt(TRADING_DAYS)
+        return self.entry_vol
 
 @dataclass(frozen=True)
 class ExitDecision:
@@ -138,17 +151,15 @@ class ExitDecision:
             "grants_authority": False,
         }
 
-
 def trailing_stop_price(state: PositionState) -> int:
     """Volatility-scaled trailing stop below the highest post-entry mark.
 
-    distance = highest_mark * entry_vol * trailing_atr_multiple.
+    distance = highest_mark * per_session_vol * trailing_atr_multiple.
     Stop is floored at 1 cent. Evaluated at the mark (executable proxy).
     """
-    distance = state.highest_mark_cents * state.entry_vol * state.trailing_atr_multiple
+    distance = state.highest_mark_cents * state.per_session_vol() * state.trailing_atr_multiple
     stop = int(math.floor(state.highest_mark_cents - distance))
     return max(1, stop)
-
 
 def hold_utility(state: PositionState) -> Optional[float]:
     """Remaining net utility of holding = expected_remaining_return - exit_cost.
@@ -158,7 +169,6 @@ def hold_utility(state: PositionState) -> Optional[float]:
     if state.expected_remaining_return is None:
         return None
     return state.expected_remaining_return - state.remaining_cost_frac
-
 
 def exit_utility(state: PositionState) -> float:
     """Utility of exiting now and redeploying.
@@ -170,7 +180,6 @@ def exit_utility(state: PositionState) -> float:
     if state.redeploy_utility is not None:
         return state.redeploy_utility
     return 0.0
-
 
 def decide_exit(state: PositionState) -> ExitDecision:
     """Deterministic exit decision. Priority order matters.
@@ -208,7 +217,6 @@ def decide_exit(state: PositionState) -> ExitDecision:
         return full(ExitReason.ROTATION)
 
     return ExitDecision(ExitReason.HOLD, False, 0.0, v_h, v_e, stop, limitation)
-
 
 def partial_trim_fraction(state: PositionState, risk_overage_frac: float) -> float:
     """Risk-based partial trimming fraction in [0,1].

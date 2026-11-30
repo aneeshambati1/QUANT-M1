@@ -1,35 +1,29 @@
-"""Measurement-only market risk inputs from daily OHLCV (Stage 1).
+"""Measurement-only market risk inputs from daily OHLCV (Stage 1, corrected).
 
-STAGE 1 OF A CONTROLLED UNLOCK: MEASURE AND AUDIT ONLY.
+MEASURE AND AUDIT ONLY. Does NOT change R2_DATA_UNKNOWN, does NOT modify
+MarketState, does NOT grant authority, does NOT permit new risk, and does NOT
+emit a universal [0,1] liquidity score.
 
-This module does NOT change the policy gate (R2_DATA_UNKNOWN is untouched),
-does NOT grant authority, does NOT permit new risk, and deliberately does NOT
-emit a universal [0,1] liquidity score. A universal score would be an arbitrary
-invention; liquidity adequacy is instrument- and ORDER-SIZE-relative, so it is
-assessed separately by assess_liquidity_adequacy() with caller-supplied,
-pre-registered thresholds.
-
-Separation of concerns:
-  measure_risk_inputs()        -> raw measurements + integrity + provenance.
-                                  `measurement_valid` means the MEASUREMENTS are
-                                  sound, never that risk is permitted.
-  assess_liquidity_adequacy()  -> explicit, order-size-relative judgement using
-                                  thresholds the caller must pre-register.
-
-Fail-closed contract:
-  - Required OHLCV fields must be present, finite and consistent. Missing
-    volume / high / low raises at the boundary (bars_from_rows) or is rejected
-    by the existing pit.Bar validation.
-  - A bare session DATE is refused: honest data-age requires the actual bar
-    timestamp, not an assumed midnight.
-  - Bars are filtered causally via pit.as_of_bars (ts <= cutoff AND
-    known_at <= cutoff), with vendor revisions resolved deterministically.
-  - Missing, stale, non-finite or inconsistent inputs yield an INVALID record
-    with all measurements None and explicit reasons. Nothing is defaulted.
-
-Provenance: every field is labelled MEASURED (arithmetic on observed values) or
-PROXY (an estimator, not an observation). The high-low spread is the
-Corwin-Schultz (2012) estimator and is ALWAYS labelled PROXY.
+Corrections applied after the Stage-2 audit:
+  1. SESSION-CLOSE TIMESTAMPS. Vendors stamp daily bars at session START
+     (Alpaca: midnight ET). Data age is therefore measured against the actual
+     exchange CLOSE via exchange_calendars (DST and early closes handled), never
+     a hard-coded hour offset. The raw vendor timestamp is preserved in
+     provenance. Bars whose session has not yet CLOSED at the decision cutoff
+     are excluded, so an in-progress session can never leak into measurement.
+  2. BACKFILL vs OBSERVED AVAILABILITY. A self-stamped backfill known_at cannot
+     yield a vendor latency. With lag_basis="NOT_OBSERVED" (default) the
+     ingestion lag is None and labelled NOT_OBSERVED. Only genuine receipt or
+     vendor-publication timestamps produce a lag, and it is named INGESTION lag
+     unless the vendor supplies publication time.
+  3. FEED SCOPE. feed_scope is IEX_ONLY, CONSOLIDATED or UNKNOWN and is recorded
+     in provenance. Liquidity adequacy FAILS CLOSED unless CONSOLIDATED. IEX ADV
+     remains visible as a venue-specific diagnostic, never as consolidated ADV.
+     Consolidated volume still does not make Corwin-Schultz a quoted spread:
+     adequacy additionally requires a separately supplied MEASURED quoted
+     spread, so the proxy alone can never authorize an adequacy decision.
+  4. n_revisions_resolved renamed to n_sessions (it counts sessions, not
+     revisions).
 
 RESEARCH / PAPER ONLY. Grants no authority. Routes no orders.
 """
@@ -38,11 +32,16 @@ from __future__ import annotations
 import math
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
+from functools import lru_cache
 from typing import Iterable, Mapping, Optional, Sequence
+
+import pandas as pd
 
 from .pit import Bar, as_of_bars
 
 SPREAD_PROXY_METHOD = "corwin_schultz_2012"
+FEED_SCOPES = ("IEX_ONLY", "CONSOLIDATED", "UNKNOWN")
+LAG_BASES = ("NOT_OBSERVED", "SELF_STAMPED_RECEIPT", "VENDOR_PUBLICATION")
 
 
 def _utc(value: str, name: str) -> datetime:
@@ -66,6 +65,20 @@ def _finite(value: object) -> bool:
             and math.isfinite(value))
 
 
+@lru_cache(maxsize=4)
+def _calendar(name: str):
+    import exchange_calendars as xcals
+    return xcals.get_calendar(name)
+
+
+@lru_cache(maxsize=8192)
+def _session_close_iso(calendar_name: str, session_date: str) -> str:
+    """Actual exchange close for a session date (DST/early-close aware)."""
+    cal = _calendar(calendar_name)
+    close = cal.session_close(pd.Timestamp(session_date))
+    return _iso(close.to_pydatetime())
+
+
 _REQUIRED_ROW_FIELDS = ("ts", "open", "high", "low", "close", "volume", "known_at")
 
 
@@ -80,9 +93,8 @@ def bars_from_rows(
     """Build validated pit.Bar objects from provider rows. Fail-closed boundary.
 
     Each row MUST carry ts (full timezone-aware ISO instant, NOT a bare date),
-    open, high, low, close, volume and known_at. A missing field raises; it is
-    never silently defaulted. OHLC consistency and positivity are enforced by
-    the existing pit.Bar validation.
+    open, high, low, close, volume and known_at. Missing fields raise; nothing
+    is defaulted. OHLC consistency/positivity enforced by pit.Bar.
     """
     if not isinstance(symbol, str) or not symbol.strip():
         raise ValueError("symbol must be a non-empty string")
@@ -116,25 +128,25 @@ def bars_from_rows(
 
 @dataclass(frozen=True)
 class RiskInputMeasurement:
-    """Structured measurement record. NEVER a permission or a score.
-
-    measurement_valid describes MEASUREMENT INTEGRITY only. permits_new_risk and
-    grants_authority are constant False: this record cannot unblock a gate.
-    """
+    """Structured measurement record. NEVER a permission or a score."""
     symbol: str
     decision_ts: str
     measurement_valid: bool
     reasons: tuple[str, ...] = ()
     n_bars: int = 0
-    window_start_ts: Optional[str] = None
-    window_end_ts: Optional[str] = None
+    window_start_session: Optional[str] = None
+    window_end_session: Optional[str] = None
+    window_start_close_ts: Optional[str] = None
+    window_end_close_ts: Optional[str] = None
     adv_cents: Optional[int] = None
     adv_window_sessions: int = 0
     zero_volume_window: bool = False
     spread_proxy_bps: Optional[float] = None
     spread_proxy_method: str = SPREAD_PROXY_METHOD
     data_age_secs: Optional[int] = None
-    availability_lag_secs: Optional[int] = None
+    ingestion_lag_secs: Optional[int] = None
+    lag_basis: str = "NOT_OBSERVED"
+    feed_scope: str = "UNKNOWN"
     provenance: dict = field(default_factory=dict)
     permits_new_risk: bool = False
     grants_authority: bool = False
@@ -146,15 +158,19 @@ class RiskInputMeasurement:
             "measurement_valid": self.measurement_valid,
             "reasons": list(self.reasons),
             "n_bars": self.n_bars,
-            "window_start_ts": self.window_start_ts,
-            "window_end_ts": self.window_end_ts,
+            "window_start_session": self.window_start_session,
+            "window_end_session": self.window_end_session,
+            "window_start_close_ts": self.window_start_close_ts,
+            "window_end_close_ts": self.window_end_close_ts,
             "adv_cents": self.adv_cents,
             "adv_window_sessions": self.adv_window_sessions,
             "zero_volume_window": self.zero_volume_window,
             "spread_proxy_bps": self.spread_proxy_bps,
             "spread_proxy_method": self.spread_proxy_method,
             "data_age_secs": self.data_age_secs,
-            "availability_lag_secs": self.availability_lag_secs,
+            "ingestion_lag_secs": self.ingestion_lag_secs,
+            "lag_basis": self.lag_basis,
+            "feed_scope": self.feed_scope,
             "provenance": dict(self.provenance),
             "permits_new_risk": False,
             "grants_authority": False,
@@ -162,14 +178,7 @@ class RiskInputMeasurement:
 
 
 def _corwin_schultz_spread(bars: Sequence[Bar]) -> Optional[float]:
-    """Corwin-Schultz (2012) high-low spread estimator. PROXY, not a quote.
-
-    beta  = sum of ln(H/L)^2 over two consecutive sessions
-    gamma = ln(two-session H / two-session L)^2
-    alpha = (sqrt(2*beta) - sqrt(beta))/k - sqrt(gamma/k),  k = 3 - 2*sqrt(2)
-    S     = 2*(exp(alpha) - 1)/(1 + exp(alpha)), truncated at 0
-    Estimates are averaged over the available consecutive pairs.
-    """
+    """Corwin-Schultz (2012) high-low spread estimator. PROXY, not a quote."""
     if len(bars) < 2:
         return None
     k = 3.0 - 2.0 * math.sqrt(2.0)
@@ -203,16 +212,17 @@ def measure_risk_inputs(
     spread_window: int = 20,
     min_sessions: int = 20,
     max_data_age_secs: Optional[int] = None,
+    calendar_name: str = "XNYS",
+    feed_scope: str = "UNKNOWN",
+    lag_basis: str = "NOT_OBSERVED",
 ) -> RiskInputMeasurement:
-    """Measure ADV, high-low spread PROXY and data age. MEASUREMENT ONLY.
+    """Measure ADV, high-low spread PROXY and session-close-based data age.
 
-    bars are filtered causally at decision_ts (ts <= cutoff AND known_at <=
-    cutoff) with vendor revisions resolved by pit.as_of_bars.
+    Bars are filtered causally by pit.as_of_bars (ts and known_at <= cutoff) and
+    additionally by SESSION CLOSE <= cutoff, so an in-progress session is never
+    used. Data age is measured from the exchange close, not the vendor stamp.
 
-    max_data_age_secs is OPTIONAL. When supplied, exceeding it invalidates the
-    record ("stale_bars"). When omitted, age is measured and reported but not
-    judged — freshness policy belongs to the caller, not to this module.
-
+    feed_scope and lag_basis are recorded, never inferred optimistically.
     Never emits a liquidity score. Never permits risk.
     """
     cut = _utc(decision_ts, "decision_ts")
@@ -225,46 +235,81 @@ def measure_risk_inputs(
         or max_data_age_secs < 0
     ):
         raise ValueError("max_data_age_secs must be a nonnegative integer or None")
+    if feed_scope not in FEED_SCOPES:
+        raise ValueError(f"feed_scope must be one of {FEED_SCOPES}")
+    if lag_basis not in LAG_BASES:
+        raise ValueError(f"lag_basis must be one of {LAG_BASES}")
 
+    cal = _calendar(calendar_name)
     available = as_of_bars(bars, symbol, decision_ts)
-    prov_base = {"source": None, "vintage_id": None,
-                 "field_labels": {
-                     "adv_cents": "MEASURED",
-                     "data_age_secs": "MEASURED",
-                     "availability_lag_secs": "MEASURED",
-                     "spread_proxy_bps": "PROXY",
-                 },
-                 "spread_estimator": SPREAD_PROXY_METHOD,
-                 "note": "Measurement only; not a permission, not a score."}
+
+    prov_base = {
+        "source": None, "vintage_id": None, "calendar": calendar_name,
+        "feed_scope": feed_scope,
+        "lag_basis": lag_basis,
+        "field_labels": {
+            "adv_cents": "MEASURED",
+            "data_age_secs": "MEASURED",
+            "ingestion_lag_secs": ("NOT_OBSERVED" if lag_basis == "NOT_OBSERVED"
+                                   else "MEASURED"),
+            "spread_proxy_bps": "PROXY",
+        },
+        "spread_estimator": SPREAD_PROXY_METHOD,
+        "adv_is_consolidated": feed_scope == "CONSOLIDATED",
+        "note": "Measurement only; not a permission, not a score.",
+    }
 
     def invalid(reasons: Sequence[str], n: int = 0) -> RiskInputMeasurement:
         return RiskInputMeasurement(symbol=symbol, decision_ts=_iso(cut),
                                     measurement_valid=False,
                                     reasons=tuple(reasons), n_bars=n,
+                                    lag_basis=lag_basis, feed_scope=feed_scope,
                                     provenance=prov_base)
 
     if not available:
         return invalid(["no_bars_available_at_cutoff"])
-    if len(available) < min_sessions:
-        return invalid([f"insufficient_sessions:{len(available)}<{min_sessions}"],
-                       n=len(available))
 
-    latest = available[-1]
+    # Map each vendor bar to its session and actual exchange close.
+    mapped: list[tuple[Bar, str, str]] = []
+    excluded_open = 0
+    for b in available:
+        local = pd.Timestamp(_utc(b.ts, "bar.ts")).tz_convert(cal.tz)
+        session_date = local.date().isoformat()
+        if not cal.is_session(pd.Timestamp(session_date)):
+            return invalid([f"vendor_date_not_a_session:{session_date}"],
+                           n=len(available))
+        close_iso = _session_close_iso(calendar_name, session_date)
+        if _utc(close_iso, "session_close") > cut:
+            excluded_open += 1
+            continue
+        mapped.append((b, session_date, close_iso))
+
+    if not mapped:
+        return invalid(["no_closed_session_at_cutoff"], n=len(available))
+    if len(mapped) < min_sessions:
+        return invalid([f"insufficient_sessions:{len(mapped)}<{min_sessions}"],
+                       n=len(mapped))
+
+    latest_bar, latest_session, latest_close = mapped[-1]
     prov = dict(prov_base)
-    prov["source"] = latest.source
-    prov["vintage_id"] = latest.vintage_id
-    prov["latest_known_at"] = latest.known_at
-    prov["n_revisions_resolved"] = len(available)
+    prov["source"] = latest_bar.source
+    prov["vintage_id"] = latest_bar.vintage_id
+    prov["vendor_ts"] = latest_bar.ts
+    prov["latest_session"] = latest_session
+    prov["latest_session_close_ts"] = latest_close
+    prov["latest_known_at"] = latest_bar.known_at
+    prov["n_sessions"] = len(mapped)
+    prov["n_excluded_unclosed_sessions"] = excluded_open
 
-    adv_tail = available[-adv_window:]
-    spread_tail = available[-spread_window:]
+    adv_tail = [b for b, _, _ in mapped[-adv_window:]]
+    spread_tail = [b for b, _, _ in mapped[-spread_window:]]
 
     dollar_volumes = [b.volume * b.close for b in adv_tail]
     if not all(_finite(v) and v >= 0 for v in dollar_volumes):
-        return invalid(["non_finite_or_negative_dollar_volume"], n=len(available))
+        return invalid(["non_finite_or_negative_dollar_volume"], n=len(mapped))
     adv_usd = sum(dollar_volumes) / len(dollar_volumes)
     if not _finite(adv_usd):
-        return invalid(["non_finite_adv"], n=len(available))
+        return invalid(["non_finite_adv"], n=len(mapped))
     adv_cents = int(round(adv_usd * 100))
     zero_volume = all(b.volume == 0 for b in adv_tail)
 
@@ -274,16 +319,19 @@ def measure_risk_inputs(
         reasons.append("spread_proxy_unavailable")
     spread_bps = None if spread is None else float(spread * 10_000.0)
     if spread_bps is not None and not _finite(spread_bps):
-        return invalid(["non_finite_spread_proxy"], n=len(available))
+        return invalid(["non_finite_spread_proxy"], n=len(mapped))
 
-    latest_ts = _utc(latest.ts, "bar.ts")
-    latest_known = _utc(latest.known_at, "bar.known_at")
-    age = int((cut - latest_ts).total_seconds())
-    lag = int((latest_known - latest_ts).total_seconds())
+    close_dt = _utc(latest_close, "session_close")
+    age = int((cut - close_dt).total_seconds())
     if age < 0:
-        return invalid(["bar_timestamp_after_decision"], n=len(available))
-    if lag < 0:
-        return invalid(["known_at_before_bar_timestamp"], n=len(available))
+        return invalid(["session_close_after_decision"], n=len(mapped))
+
+    lag: Optional[int] = None
+    if lag_basis != "NOT_OBSERVED":
+        lag = int((_utc(latest_bar.known_at, "bar.known_at") - close_dt).total_seconds())
+        if lag < 0:
+            reasons.append("receipt_before_session_close")
+
     if max_data_age_secs is not None and age > max_data_age_secs:
         reasons.append(f"stale_bars:{age}>{max_data_age_secs}")
 
@@ -291,14 +339,18 @@ def measure_risk_inputs(
     return RiskInputMeasurement(
         symbol=symbol, decision_ts=_iso(cut),
         measurement_valid=valid, reasons=tuple(reasons),
-        n_bars=len(available),
-        window_start_ts=adv_tail[0].ts, window_end_ts=latest.ts,
+        n_bars=len(mapped),
+        window_start_session=mapped[-adv_window:][0][1],
+        window_end_session=latest_session,
+        window_start_close_ts=mapped[-adv_window:][0][2],
+        window_end_close_ts=latest_close,
         adv_cents=adv_cents if valid else None,
         adv_window_sessions=len(adv_tail),
         zero_volume_window=zero_volume,
         spread_proxy_bps=spread_bps if valid else None,
         data_age_secs=age if valid else None,
-        availability_lag_secs=lag if valid else None,
+        ingestion_lag_secs=lag if valid else None,
+        lag_basis=lag_basis, feed_scope=feed_scope,
         provenance=prov,
     )
 
@@ -310,12 +362,13 @@ def assess_liquidity_adequacy(
     max_participation_frac: float,
     max_spread_bps: float,
     max_data_age_secs: int,
+    quoted_spread_bps: Optional[float] = None,
 ) -> dict:
-    """Order-size-relative liquidity adequacy. NO defaults, NO authority.
+    """Order-size-relative adequacy. NO defaults, NO authority, FAIL CLOSED.
 
-    Every threshold is a REQUIRED keyword: the caller must pre-register them
-    before examining strategy performance. Adequacy is a judgement about one
-    intended order, not a universal instrument score, and never a permission.
+    Requires CONSOLIDATED feed scope AND a separately supplied MEASURED quoted
+    spread. The Corwin-Schultz proxy is reported as a diagnostic only and can
+    never satisfy the spread cap on its own.
     """
     if not isinstance(measurement, RiskInputMeasurement):
         return {"adequate": False, "reasons": ["invalid_measurement_object"],
@@ -330,10 +383,16 @@ def assess_liquidity_adequacy(
     if isinstance(max_data_age_secs, bool) or not isinstance(max_data_age_secs, int) \
             or max_data_age_secs < 0:
         raise ValueError("max_data_age_secs must be a nonnegative integer")
+    if quoted_spread_bps is not None and (not _finite(quoted_spread_bps)
+                                          or quoted_spread_bps < 0):
+        raise ValueError("quoted_spread_bps must be finite and >= 0 or None")
 
     reasons: list[str] = []
     if not measurement.measurement_valid:
         reasons.append("measurement_invalid")
+    if measurement.feed_scope != "CONSOLIDATED":
+        reasons.append(f"feed_scope_not_consolidated:{measurement.feed_scope}")
+
     adv = measurement.adv_cents
     participation = None
     if adv is None or adv <= 0:
@@ -342,11 +401,12 @@ def assess_liquidity_adequacy(
         participation = order_notional_cents / adv
         if participation > max_participation_frac:
             reasons.append("participation_exceeds_cap")
-    sp = measurement.spread_proxy_bps
-    if sp is None:
-        reasons.append("spread_proxy_unavailable")
-    elif sp > max_spread_bps:
-        reasons.append("spread_proxy_exceeds_cap")
+
+    if quoted_spread_bps is None:
+        reasons.append("quoted_spread_unvalidated")
+    elif quoted_spread_bps > max_spread_bps:
+        reasons.append("quoted_spread_exceeds_cap")
+
     age = measurement.data_age_secs
     if age is None:
         reasons.append("data_age_unknown")
@@ -358,12 +418,14 @@ def assess_liquidity_adequacy(
         "reasons": reasons,
         "participation_frac": participation,
         "order_notional_cents": order_notional_cents,
+        "feed_scope": measurement.feed_scope,
+        "quoted_spread_bps": quoted_spread_bps,
+        "spread_proxy_bps_diagnostic_only": measurement.spread_proxy_bps,
         "thresholds": {
             "max_participation_frac": max_participation_frac,
             "max_spread_bps": max_spread_bps,
             "max_data_age_secs": max_data_age_secs,
         },
-        "spread_is_proxy": True,
         "grants_authority": False,
         "permits_new_risk": False,
     }

@@ -22,11 +22,13 @@ def _cov():
 
 
 def _proposal(sid="T1", **kw):
+    # Defaults chosen so net utility is POSITIVE:
+    # 0.5*0.10 - 1.0*0.02 - 0.001 - 0.5*0.01 = 0.024 over 5 sessions > 0.
     base = dict(
         strategy_id=sid,
         target_weights=np.array([0.3, 0.2, 0.1]),
         phi=0.5,
-        expected_gross_return=0.05,
+        expected_gross_return=0.10,
         uncertainty=0.02,
         round_trip_cost=0.001,
         conditional_tail_loss=0.01,
@@ -94,6 +96,12 @@ class TestNetUtility:
     def test_vetoed_or_inactive_excluded(self):
         cfg = HierarchicalConfig()
         props = [_proposal(vetoed=True), _proposal(sid="T2", activated=False)]
+        assert eligible_proposals(props, cfg) == []
+
+    def test_negative_utility_excluded(self):
+        cfg = HierarchicalConfig()
+        # High uncertainty makes utility negative -> not eligible.
+        props = [_proposal(uncertainty=0.5)]
         assert eligible_proposals(props, cfg) == []
 
 

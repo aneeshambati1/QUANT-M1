@@ -24,6 +24,13 @@ Corrections applied after the Stage-2 audit:
      spread, so the proxy alone can never authorize an adequacy decision.
   4. n_revisions_resolved renamed to n_sessions (it counts sessions, not
      revisions).
+  5. FEED-SCOPE / SOURCE CONSISTENCY. feed_scope is no longer blindly trusted.
+     It is INFERRED from every bar's declared source; an explicit caller claim
+     that contradicts the inferred scope invalidates the measurement, and bars
+     with mixed scopes are rejected. Omitting feed_scope infers it. LIMITATION:
+     this enforces CONSISTENCY between two declared provenance fields; it is not
+     cryptographic proof of the vendor's actual feed. An unrecognized source
+     yields UNKNOWN, which fails adequacy closed.
 
 RESEARCH / PAPER ONLY. Grants no authority. Routes no orders.
 """
@@ -42,6 +49,22 @@ from .pit import Bar, as_of_bars
 SPREAD_PROXY_METHOD = "corwin_schultz_2012"
 FEED_SCOPES = ("IEX_ONLY", "CONSOLIDATED", "UNKNOWN")
 LAG_BASES = ("NOT_OBSERVED", "SELF_STAMPED_RECEIPT", "VENDOR_PUBLICATION")
+
+_SINGLE_VENUE_MARKERS = ("iex",)
+_CONSOLIDATED_MARKERS = ("sip", "consolidated", "cta", "utp")
+
+
+def infer_feed_scope(source: str) -> str:
+    """Infer feed scope from a declared bar source. Unrecognized -> UNKNOWN.
+
+    Consistency heuristic only; not proof of the vendor's actual entitlement.
+    """
+    s = (source or "").lower()
+    if any(m in s for m in _SINGLE_VENUE_MARKERS):
+        return "IEX_ONLY"
+    if any(m in s for m in _CONSOLIDATED_MARKERS):
+        return "CONSOLIDATED"
+    return "UNKNOWN"
 
 
 def _utc(value: str, name: str) -> datetime:
@@ -213,7 +236,7 @@ def measure_risk_inputs(
     min_sessions: int = 20,
     max_data_age_secs: Optional[int] = None,
     calendar_name: str = "XNYS",
-    feed_scope: str = "UNKNOWN",
+    feed_scope: Optional[str] = None,
     lag_basis: str = "NOT_OBSERVED",
 ) -> RiskInputMeasurement:
     """Measure ADV, high-low spread PROXY and session-close-based data age.
@@ -222,8 +245,9 @@ def measure_risk_inputs(
     additionally by SESSION CLOSE <= cutoff, so an in-progress session is never
     used. Data age is measured from the exchange close, not the vendor stamp.
 
-    feed_scope and lag_basis are recorded, never inferred optimistically.
-    Never emits a liquidity score. Never permits risk.
+    feed_scope=None infers the scope from bar sources. An explicit claim must
+    MATCH the inferred scope or the measurement is invalid. Mixed-source bars
+    are rejected. Never emits a liquidity score. Never permits risk.
     """
     cut = _utc(decision_ts, "decision_ts")
     for name, value in (("adv_window", adv_window), ("spread_window", spread_window),
@@ -235,39 +259,55 @@ def measure_risk_inputs(
         or max_data_age_secs < 0
     ):
         raise ValueError("max_data_age_secs must be a nonnegative integer or None")
-    if feed_scope not in FEED_SCOPES:
-        raise ValueError(f"feed_scope must be one of {FEED_SCOPES}")
+    if feed_scope is not None and feed_scope not in FEED_SCOPES:
+        raise ValueError(f"feed_scope must be one of {FEED_SCOPES} or None")
     if lag_basis not in LAG_BASES:
         raise ValueError(f"lag_basis must be one of {LAG_BASES}")
 
     cal = _calendar(calendar_name)
     available = as_of_bars(bars, symbol, decision_ts)
 
-    prov_base = {
-        "source": None, "vintage_id": None, "calendar": calendar_name,
-        "feed_scope": feed_scope,
-        "lag_basis": lag_basis,
-        "field_labels": {
-            "adv_cents": "MEASURED",
-            "data_age_secs": "MEASURED",
-            "ingestion_lag_secs": ("NOT_OBSERVED" if lag_basis == "NOT_OBSERVED"
-                                   else "MEASURED"),
-            "spread_proxy_bps": "PROXY",
-        },
-        "spread_estimator": SPREAD_PROXY_METHOD,
-        "adv_is_consolidated": feed_scope == "CONSOLIDATED",
-        "note": "Measurement only; not a permission, not a score.",
-    }
+    def prov_for(feed: str) -> dict:
+        return {
+            "source": None, "vintage_id": None, "calendar": calendar_name,
+            "feed_scope": feed,
+            "lag_basis": lag_basis,
+            "field_labels": {
+                "adv_cents": "MEASURED",
+                "data_age_secs": "MEASURED",
+                "ingestion_lag_secs": ("NOT_OBSERVED" if lag_basis == "NOT_OBSERVED"
+                                       else "MEASURED"),
+                "spread_proxy_bps": "PROXY",
+            },
+            "spread_estimator": SPREAD_PROXY_METHOD,
+            "adv_is_consolidated": feed == "CONSOLIDATED",
+            "note": "Measurement only; not a permission, not a score.",
+        }
 
-    def invalid(reasons: Sequence[str], n: int = 0) -> RiskInputMeasurement:
+    def invalid(reasons: Sequence[str], n: int = 0,
+                feed: str = "UNKNOWN") -> RiskInputMeasurement:
         return RiskInputMeasurement(symbol=symbol, decision_ts=_iso(cut),
                                     measurement_valid=False,
                                     reasons=tuple(reasons), n_bars=n,
-                                    lag_basis=lag_basis, feed_scope=feed_scope,
-                                    provenance=prov_base)
+                                    lag_basis=lag_basis, feed_scope=feed,
+                                    provenance=prov_for(feed))
 
     if not available:
         return invalid(["no_bars_available_at_cutoff"])
+
+    # Feed-scope / source consistency (fail closed on mislabel or mixed feeds).
+    scopes = {infer_feed_scope(b.source) for b in available}
+    if len(scopes) > 1:
+        return invalid(["mixed_feed_scopes_in_bars"], n=len(available))
+    inferred = next(iter(scopes))
+    if feed_scope is None:
+        effective = inferred
+    elif feed_scope != inferred:
+        return invalid(
+            [f"feed_scope_source_mismatch:claimed={feed_scope},inferred={inferred}"],
+            n=len(available), feed=inferred)
+    else:
+        effective = feed_scope
 
     # Map each vendor bar to its session and actual exchange close.
     mapped: list[tuple[Bar, str, str]] = []
@@ -277,7 +317,7 @@ def measure_risk_inputs(
         session_date = local.date().isoformat()
         if not cal.is_session(pd.Timestamp(session_date)):
             return invalid([f"vendor_date_not_a_session:{session_date}"],
-                           n=len(available))
+                           n=len(available), feed=effective)
         close_iso = _session_close_iso(calendar_name, session_date)
         if _utc(close_iso, "session_close") > cut:
             excluded_open += 1
@@ -285,13 +325,13 @@ def measure_risk_inputs(
         mapped.append((b, session_date, close_iso))
 
     if not mapped:
-        return invalid(["no_closed_session_at_cutoff"], n=len(available))
+        return invalid(["no_closed_session_at_cutoff"], n=len(available), feed=effective)
     if len(mapped) < min_sessions:
         return invalid([f"insufficient_sessions:{len(mapped)}<{min_sessions}"],
-                       n=len(mapped))
+                       n=len(mapped), feed=effective)
 
     latest_bar, latest_session, latest_close = mapped[-1]
-    prov = dict(prov_base)
+    prov = prov_for(effective)
     prov["source"] = latest_bar.source
     prov["vintage_id"] = latest_bar.vintage_id
     prov["vendor_ts"] = latest_bar.ts
@@ -300,16 +340,17 @@ def measure_risk_inputs(
     prov["latest_known_at"] = latest_bar.known_at
     prov["n_sessions"] = len(mapped)
     prov["n_excluded_unclosed_sessions"] = excluded_open
+    prov["feed_scope_inferred_from_source"] = inferred
 
     adv_tail = [b for b, _, _ in mapped[-adv_window:]]
     spread_tail = [b for b, _, _ in mapped[-spread_window:]]
 
     dollar_volumes = [b.volume * b.close for b in adv_tail]
     if not all(_finite(v) and v >= 0 for v in dollar_volumes):
-        return invalid(["non_finite_or_negative_dollar_volume"], n=len(mapped))
+        return invalid(["non_finite_or_negative_dollar_volume"], n=len(mapped), feed=effective)
     adv_usd = sum(dollar_volumes) / len(dollar_volumes)
     if not _finite(adv_usd):
-        return invalid(["non_finite_adv"], n=len(mapped))
+        return invalid(["non_finite_adv"], n=len(mapped), feed=effective)
     adv_cents = int(round(adv_usd * 100))
     zero_volume = all(b.volume == 0 for b in adv_tail)
 
@@ -319,12 +360,12 @@ def measure_risk_inputs(
         reasons.append("spread_proxy_unavailable")
     spread_bps = None if spread is None else float(spread * 10_000.0)
     if spread_bps is not None and not _finite(spread_bps):
-        return invalid(["non_finite_spread_proxy"], n=len(mapped))
+        return invalid(["non_finite_spread_proxy"], n=len(mapped), feed=effective)
 
     close_dt = _utc(latest_close, "session_close")
     age = int((cut - close_dt).total_seconds())
     if age < 0:
-        return invalid(["session_close_after_decision"], n=len(mapped))
+        return invalid(["session_close_after_decision"], n=len(mapped), feed=effective)
 
     lag: Optional[int] = None
     if lag_basis != "NOT_OBSERVED":
@@ -350,7 +391,7 @@ def measure_risk_inputs(
         spread_proxy_bps=spread_bps if valid else None,
         data_age_secs=age if valid else None,
         ingestion_lag_secs=lag if valid else None,
-        lag_basis=lag_basis, feed_scope=feed_scope,
+        lag_basis=lag_basis, feed_scope=effective,
         provenance=prov,
     )
 

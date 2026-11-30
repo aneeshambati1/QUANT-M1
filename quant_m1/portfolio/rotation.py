@@ -188,9 +188,11 @@ def plan_rotation(
     bridge_used = min(bridge_available, request - free_used)
     buy_now = free_used + bridge_used
 
-    if not trims and buy_now < request:
-        return RotationPlan(request, free, bridge_used, 0, (), buy_now,
-                            "insufficient_core_to_fund")
+    # If Core trimming still cannot cover the remaining need, the request is
+    # under-fundable even after settlement. Report it honestly.
+    if remaining_need > 0:
+        return RotationPlan(request, free, bridge_used, core_liq, tuple(trims),
+                            buy_now, "insufficient_core_to_fund")
 
     return RotationPlan(request, free, bridge_used, core_liq, tuple(trims),
                         buy_now, None)

@@ -8,13 +8,6 @@ HOR-MSA directive (Batches 0–6) only.
 
 **Status:** PAPER / RESEARCH ONLY. NO TRADEABLE EDGE DEMONSTRATED. NO LIVE CAPITAL.
 
-**Authoritative test count:** the GitHub Actions `tests` workflow at the current
-HEAD. Historical counts in earlier memos are superseded. During implementation,
-local clean-clone full-suite runs progressed 709 → 965 passed / 0 failed across
-Batches 0–6. The CI run at the final commit is the authoritative confirmation;
-verify it in the Actions tab (the commits/runs API exhibited caching lag during
-implementation, so local clean-clone runs were used as interim evidence).
-
 ---
 
 ## 1. Scope and Constitution
@@ -196,6 +189,55 @@ and are verified by the test suite:
    only after the above gates; keep the Risk Kernel as final authority.
 5. Keep `RESULTS.md` and `DEFECT_REGISTER.md` as the historical research/defect
    records; update them only with verified findings at a verified HEAD.
+
+---
+
+## 7. Audit-Fix Record (post-Batch 6 red-team remediation)
+
+An independent red-team audit of the landed architecture identified concrete
+defects. Each was verified against HEAD, fixed with a regression test, and the
+full suite re-run on a clean clone. Authoritative local result: **1000 passed,
+0 failed**. (The GitHub Actions API exhibited cache lag during this period;
+the clean-clone local run is the reliable verification. Confirm the CI run at
+the final commit in the Actions tab.)
+
+### 7.1 Defects fixed (production code)
+
+| Defect | Fix | Regression test |
+|---|---|---|
+| Maturity timing: outcomes maturing at the current close were applied to trackers BEFORE `run_cycle`, leaking same-close information into that session's weights | `run_paper_session` now computes maturation pre-step but applies tracker/adaptive updates AFTER `run_paper_step` (next-session effect only) | `test_batch11_audit_fixes.py::TestMaturityTiming` |
+| Non-atomic Alpaca snapshot: local positions/cash/orders mutated before all orders validated; a later invalid order left partial mutation | `snapshot()` stages all reads, validates every order, commits only if fully valid; added `math.isfinite(avg_usd)` guard rejecting NaN/inf broker prices | `test_batch11_audit_fixes.py::TestAtomicSnapshot` |
+| Tier-0 methodology mismatch: standalone Sharpe instead of Core-counterfactual hurdle; unconditional T1; correlation-only T4; fixed assumed turnover; PBO over cost scenarios | `tier0_falsification.py` now: conditional T1 low-vol-uptrend gate; T4 vol-state trigger; actual-turnover costs; incremental-vs-Core hurdle; PBO over genuine candidates (conditional vs unconditional) | `test_batch11_audit_fixes.py::TestTier0Methodology` |
+
+### 7.2 Supporting additions (additive, no behavior change to legacy path)
+
+- `scripts/freeze_sleeve_protocol.py` — pre-registers H1–H4 in the hash-chained
+  `TrialLedger` BEFORE any OOS run; idempotent; records no results; grants no
+  authority. Test: `test_batch8_freeze.py`.
+- `quant_m1/research/tier0_falsification.py` — coarse negative falsification of
+  T1/T4 only; labelled PROVISIONAL_EXPLORATORY; never graduates. Test:
+  `test_batch9_tier0_falsification.py`.
+- `quant_m1/data/adapters/free_ohlcv.py` — provider-neutral free-feed OHLCV
+  adapter reusing the drift-safe archive; conservative capability flags
+  (`delisted_coverage`/`pit_timestamps` False unless explicitly verified), so a
+  free feed can never pass as Tier-1. Test: `test_batch10_free_ohlcv.py`.
+- `docs/EXPERIMENTAL_SLEEVE_PROTOCOL.md` — pre-registration draft for a virtual,
+  paper-only Category B experimental sleeve (owner's conditional-sleeve idea as
+  a falsification program, not a capital rule).
+
+### 7.3 Test-fixture corrections (tests only; production code was correct)
+
+- Drift test scaled the whole OHLC bar (not just close) so OHLC integrity holds
+  and drift is detected.
+- Atomic-snapshot fake API gained `submit_order` so `send()` succeeds offline.
+
+### 7.4 Verification
+
+- Clean-clone full suite: **1000 passed, 0 failed**.
+- Constitution intact: paper-only, Risk Kernel final, no fabricated data, no
+  edge claim, frozen evidence untouched.
+- CI at the final commit: confirm in the Actions tab (API cache lag prevented
+  remote confirmation here).
 
 ---
 

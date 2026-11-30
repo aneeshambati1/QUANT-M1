@@ -1,4 +1,4 @@
-"""Batch 12 (corrected): session-close timing, lag basis, feed scope. No authority."""
+"""Batch 12 (corrected): session-close timing, lag basis, feed-scope consistency."""
 from __future__ import annotations
 
 import pandas as pd
@@ -8,7 +8,7 @@ import exchange_calendars as xcals
 from quant_m1.data.pit import Bar
 from quant_m1.data.risk_inputs import (
     bars_from_rows, measure_risk_inputs, assess_liquidity_adequacy,
-    SPREAD_PROXY_METHOD,
+    infer_feed_scope, SPREAD_PROXY_METHOD,
 )
 from quant_m1.meta.state import MarketState
 from quant_m1.meta.policy import decide
@@ -23,11 +23,6 @@ def _session_close_utc(date_str):
 
 
 def _row(date_str, close=100.0, volume=1_000_000.0, known_at=None):
-    """Vendor-style bar stamped midnight exchange-local (Alpaca convention).
-
-    Default known_at = session close + 5 minutes, so the bar is genuinely
-    available shortly after its session closes (not a full day later).
-    """
     ts = pd.Timestamp(date_str).tz_localize("America/New_York")
     o = close * 1.001
     h, l = max(o, close) * 1.01, min(o, close) * 0.99
@@ -38,10 +33,10 @@ def _row(date_str, close=100.0, volume=1_000_000.0, known_at=None):
             "close": close, "volume": volume, "known_at": known_at}
 
 
-def _bars(dates=None, **kw):
+def _bars(dates=None, source="alpaca", **kw):
     dates = dates or SESSIONS
     return bars_from_rows("SPY", [_row(d, **kw) for d in dates],
-                          source="alpaca", vintage_id="v1")
+                          source=source, vintage_id="v1")
 
 
 def _after_close(date_str, minutes=60):
@@ -108,10 +103,6 @@ class TestSessionCloseTiming:
         assert m.provenance["latest_session_close_ts"] == "2026-11-27T18:00:00Z"
 
     def test_unclosed_session_excluded(self):
-        # Construct a partial/intraday bar for 2026-11-27 that is KNOWN before
-        # the cutoff (known_at 16:00Z) but whose session has NOT yet closed
-        # (close 18:00Z). At cut 17:00Z it passes the availability filter yet
-        # must be excluded by the session-close check.
         rows = [_row(d) for d in SESSIONS if d != "2026-11-27"]
         rows.append(_row("2026-11-27", known_at="2026-11-27T16:00:00+00:00"))
         bars = bars_from_rows("SPY", rows, source="alpaca", vintage_id="v1")
@@ -150,6 +141,43 @@ class TestLagBasis:
                                 lag_basis="GUESSED")
 
 
+class TestFeedScopeConsistency:
+    def test_inference(self):
+        assert infer_feed_scope("alpaca:iex:raw") == "IEX_ONLY"
+        assert infer_feed_scope("alpaca:sip:raw") == "CONSOLIDATED"
+        assert infer_feed_scope("alpaca") == "UNKNOWN"
+
+    def test_omitted_scope_is_inferred(self):
+        m = measure_risk_inputs(_bars(source="alpaca:iex:raw"), "SPY",
+                                _after_close("2026-11-27"))
+        assert m.feed_scope == "IEX_ONLY"
+        assert m.provenance["adv_is_consolidated"] is False
+
+    def test_mislabelled_consolidated_rejected(self):
+        m = measure_risk_inputs(_bars(source="alpaca:iex:raw"), "SPY",
+                                _after_close("2026-11-27"), feed_scope="CONSOLIDATED")
+        assert m.measurement_valid is False
+        assert any("feed_scope_source_mismatch" in r for r in m.reasons)
+        assert m.adv_cents is None
+        assert m.provenance["adv_is_consolidated"] is False
+
+    def test_mislabelled_iex_on_sip_rejected(self):
+        m = measure_risk_inputs(_bars(source="alpaca:sip:raw"), "SPY",
+                                _after_close("2026-11-27"), feed_scope="IEX_ONLY")
+        assert m.measurement_valid is False
+
+    def test_unknown_source_cannot_claim_consolidated(self):
+        m = measure_risk_inputs(_bars(source="alpaca"), "SPY",
+                                _after_close("2026-11-27"), feed_scope="CONSOLIDATED")
+        assert m.measurement_valid is False
+
+    def test_matching_claim_accepted(self):
+        m = measure_risk_inputs(_bars(source="alpaca:sip:raw"), "SPY",
+                                _after_close("2026-11-27"), feed_scope="CONSOLIDATED")
+        assert m.measurement_valid is True
+        assert m.provenance["adv_is_consolidated"] is True
+
+
 class TestMeasurementIntegrity:
     def test_no_universal_score(self):
         m = measure_risk_inputs(_bars(), "SPY", _after_close("2026-11-27"))
@@ -185,8 +213,11 @@ class TestMeasurementIntegrity:
 
 class TestFeedScopeAdequacy:
     def _m(self, scope):
-        return measure_risk_inputs(_bars(), "SPY", _after_close("2026-11-27"),
-                                   feed_scope=scope)
+        src = {"IEX_ONLY": "alpaca:iex:raw",
+               "CONSOLIDATED": "alpaca:sip:raw",
+               "UNKNOWN": "alpaca"}[scope]
+        return measure_risk_inputs(_bars(source=src), "SPY",
+                                   _after_close("2026-11-27"), feed_scope=scope)
 
     def test_iex_rejected(self):
         m = self._m("IEX_ONLY")
@@ -245,8 +276,8 @@ class TestPolicyUnchanged:
         assert d.rule_id == "R2_DATA_UNKNOWN"
 
     def test_measurement_does_not_touch_market_state(self):
-        m = measure_risk_inputs(_bars(), "SPY", _after_close("2026-11-27"),
-                                feed_scope="CONSOLIDATED")
+        m = measure_risk_inputs(_bars(source="alpaca:sip:raw"), "SPY",
+                                _after_close("2026-11-27"), feed_scope="CONSOLIDATED")
         ms = MarketState(as_of="2026-11-26T21:00:00+00:00", avg_corr=0.4,
                          vol_ann=0.15, liquidity_score=None, data_age_secs=None,
                          n_assets=10)

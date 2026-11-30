@@ -34,10 +34,8 @@ from .advisory_orchestration import run_advisory_cycle, submit_validated
 from .experience_manual import ExperienceManual
 from .night_shift import ResearchQueue, CandidateStatus
 
-
 def _now() -> str:
     return datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
-
 
 @dataclass
 class WorkflowReport:
@@ -96,7 +94,6 @@ class WorkflowReport:
         lines.append("No authority granted. No orders. Queue pass is not alpha evidence.")
         return "\n".join(lines)
 
-
 def _check_provenance(panel) -> tuple[bool, list[str]]:
     """Verify panel provenance/freshness flags. Fail-closed on missing."""
     reasons = []
@@ -111,7 +108,6 @@ def _check_provenance(panel) -> tuple[bool, list[str]]:
     if not getattr(panel, "content_hash", None):
         reasons.append("PANEL_HASH_MISSING")
     return (len(reasons) == 0), reasons
-
 
 def run_night_workflow(
     *,
@@ -136,7 +132,9 @@ def run_night_workflow(
     preregister_fn(candidate) -> bool : owner-governed pre-registration step.
     experiment_fn(candidate) -> result : runs a pre-registered experiment.
     data_satisfied_fn(candidate) -> bool : gates experiments on data capability.
-    All three are injected; if absent, those steps are skipped (not fabricated).
+    preregister_fn absent -> pre-registration/experiment steps skipped.
+    experiment_fn supplied -> data_satisfied_fn is MANDATORY; if absent the
+    experiment is NOT run (fail-closed), never fabricated.
     """
     report = WorkflowReport(
         started_at=now_utc, phase="night_research",
@@ -204,14 +202,17 @@ def run_night_workflow(
         except Exception as exc:
             report.errors.append(f"preregister:{cand.candidate_id}:{type(exc).__name__}")
             continue
-        if data_satisfied_fn is not None:
+        if experiment_fn is not None:
+            # Data gate is MANDATORY whenever an experiment runner is supplied.
+            if data_satisfied_fn is None:
+                report.errors.append(f"data_gate_missing:{cand.candidate_id}")
+                continue
             try:
                 if not data_satisfied_fn(cand):
                     continue
             except Exception as exc:
                 report.errors.append(f"data_gate:{cand.candidate_id}:{type(exc).__name__}")
                 continue
-        if experiment_fn is not None:
             try:
                 experiment_fn(cand)
                 report.n_experiments_run += 1
@@ -232,7 +233,6 @@ def run_night_workflow(
     # 11/13. Store report.
     _write_report(report_path, report)
     return report
-
 
 def _write_report(path: Optional[str], report: WorkflowReport) -> None:
     if not path:

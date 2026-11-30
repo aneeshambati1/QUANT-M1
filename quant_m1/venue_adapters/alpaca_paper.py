@@ -238,16 +238,23 @@ class AlpacaPaperVenue:
                 delta_qty, delta_notional, delta_cost)
 
     def _apply_fill_delta(self, vo: VenueOrder, parsed: tuple) -> None:
-        """Apply a validated cumulative fill delta to local state."""
+        """Apply a validated cumulative fill delta to local state.
+
+        delta_notional already includes quantity; the cash sign comes from
+        side only. Multiplying notional by quantity again would double-count.
+        """
         (_status, cum_qty, _avg, new_notional, new_cost,
          delta_qty, delta_notional, delta_cost) = parsed
         vo.cum_qty = cum_qty
         vo.filled_notional = new_notional
         vo.filled_cost = new_cost
         if delta_qty > 0:
-            signed = delta_qty if vo.side == "BUY" else -delta_qty
-            self.positions[vo.symbol] = self.positions.get(vo.symbol, 0) + signed
-            self.cash += (-signed * delta_notional) - delta_cost
+            signed_qty = delta_qty if vo.side == "BUY" else -delta_qty
+            self.positions[vo.symbol] = self.positions.get(vo.symbol, 0) + signed_qty
+            if vo.side == "BUY":
+                self.cash -= delta_notional + delta_cost
+            else:
+                self.cash += delta_notional - delta_cost
 
     def _read_all_broker_orders(self) -> dict[str, object]:
         """Mandatory status read for EVERY known order, including terminal.

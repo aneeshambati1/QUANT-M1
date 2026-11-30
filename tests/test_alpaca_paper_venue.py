@@ -1,4 +1,12 @@
-"""AlpacaPaperVenue tests. All use mocked SDK — no real API calls."""
+"""AlpacaPaperVenue tests. All use mocked SDK — no real API calls.
+
+Mission 0 repair: cancellation is broker-confirmed. The three pre-repair
+tests that assumed an immediate CANCEL_ACK on a successful cancel REQUEST
+now configure the broker double to confirm cancellation, matching the
+corrected lifecycle. New tests cover pending cancel, rejected request,
+confirmed cancellation, partial-fill-then-cancel, unknown status fail-closed,
+and transient recovery.
+"""
 from __future__ import annotations
 import os, sys, types
 from unittest.mock import MagicMock, patch
@@ -52,6 +60,10 @@ def venue():
     v._api.get_all_positions.return_value = []
     v._api.get_account.return_value = types.SimpleNamespace(cash="0")
     return v
+
+def _broker_order(status="new", filled_qty="0", filled_avg_price=None):
+    return types.SimpleNamespace(
+        status=status, filled_qty=filled_qty, filled_avg_price=filled_avg_price)
 
 def test_missing_env_raises():
     with patch.dict(os.environ, {}, clear=True):
@@ -113,6 +125,8 @@ def test_snapshot_none_when_absent(venue):
 
 def test_cancel(venue):
     venue.send("O1", "SPY", "BUY", 10, 500_00)
+    # Broker confirms cancellation after the request.
+    venue._api.get_order_by_client_order_id.return_value = _broker_order("cancelled")
     venue.cancel_ack("O1")
     assert venue.orders["O1"].status == "CANCELLED"
 
@@ -133,28 +147,27 @@ def test_invalid_fill(venue):
 
 def test_fill_after_cancel(venue):
     venue.send("O1", "SPY", "BUY", 10, 500_00)
+    venue._api.get_order_by_client_order_id.return_value = _broker_order("cancelled")
     venue.cancel_ack("O1")
     with pytest.raises(ValueError):
         venue.fill("O1", 10, price=500_00)
 
 def test_poll_discovers_fill(venue):
     venue.send("O1", "SPY", "BUY", 10, 500_00, cost_bps=5)
-    m = MagicMock(); m.filled_qty = "10"; m.filled_avg_price = "500.00"; m.status = "filled"
-    venue._api.get_order_by_client_order_id.return_value = m
+    venue._api.get_order_by_client_order_id.return_value = _broker_order(
+        "filled", "10", "500.00")
     evs = venue.poll_fills()
     assert len(evs) == 1 and evs[0].kind == "FILL"
     assert venue.orders["O1"].status == "FILLED"
 
 def test_poll_no_change(venue):
     venue.send("O1", "SPY", "BUY", 10, 500_00)
-    m = MagicMock(); m.filled_qty = "0"; m.status = "new"
-    venue._api.get_order_by_client_order_id.return_value = m
+    venue._api.get_order_by_client_order_id.return_value = _broker_order("new", "0")
     assert venue.poll_fills() == []
 
 def test_poll_cancel(venue):
     venue.send("O1", "SPY", "BUY", 10, 500_00)
-    m = MagicMock(); m.filled_qty = "0"; m.status = "cancelled"
-    venue._api.get_order_by_client_order_id.return_value = m
+    venue._api.get_order_by_client_order_id.return_value = _broker_order("cancelled", "0")
     assert any(e.kind == "CANCEL_ACK" for e in venue.poll_fills())
 
 def test_insufficient_power_rejects(venue):
@@ -185,21 +198,18 @@ def test_snapshot_recovers_after_transient_failure(venue):
     s = venue.snapshot()
     assert s is not None and s["complete"] is True
 
-# ---- Corrected cancel semantics (Mission 03, Finding B) ----
+# ---- Corrected cancel semantics (broker-confirmed lifecycle) ----
 
 def test_cancel_ack_failure_does_not_fabricate_cancelled(venue):
     """A failed cancel REQUEST must not fabricate CANCELLED. A later successful
     broker query confirms the order is still working, and the snapshot is
     truthful and complete (NOT forced to None)."""
     venue.send("O1", "SPY", "BUY", 10, 500_00)
-    # Broker cancel request fails.
     venue._api.cancel_order_by_client_order_id.side_effect = RuntimeError("api down")
     ev = venue.cancel_ack("O1")
     assert ev.kind == "CANCEL_REJECT"
     assert venue.orders["O1"].status != "CANCELLED"
-    # A subsequent successful broker query shows the order still working.
-    working = types.SimpleNamespace(filled_qty="0", filled_avg_price=None, status="new")
-    venue._api.get_order_by_client_order_id.return_value = working
+    venue._api.get_order_by_client_order_id.return_value = _broker_order("new", "0")
     venue._api.get_order_by_client_order_id.side_effect = None
     s = venue.snapshot()
     assert s is not None and s["complete"] is True
@@ -207,8 +217,73 @@ def test_cancel_ack_failure_does_not_fabricate_cancelled(venue):
     assert s["orders"]["O1"]["cum_qty"] == 0
 
 def test_cancel_ack_success_marks_cancelled(venue):
+    """Successful request AND broker confirmation -> CANCELLED + CANCEL_ACK."""
     venue.send("O1", "SPY", "BUY", 10, 500_00)
     venue._api.cancel_order_by_client_order_id.return_value = None
+    venue._api.get_order_by_client_order_id.return_value = _broker_order("cancelled")
     ev = venue.cancel_ack("O1")
     assert ev.kind == "CANCEL_ACK"
     assert venue.orders["O1"].status == "CANCELLED"
+
+def test_cancel_request_accepted_but_pending_not_confirmed(venue):
+    """Request accepted but broker still pending_cancel -> NO CANCEL_ACK."""
+    venue.send("O1", "SPY", "BUY", 10, 500_00)
+    venue._api.cancel_order_by_client_order_id.return_value = None
+    venue._api.get_order_by_client_order_id.return_value = _broker_order("pending_cancel")
+    ev = venue.cancel_ack("O1")
+    assert ev.kind != "CANCEL_ACK"
+    assert venue.orders["O1"].status != "CANCELLED"
+
+def test_cancel_confirmed_on_later_poll(venue):
+    """Pending cancel is confirmed by a later broker poll, not by the request."""
+    venue.send("O1", "SPY", "BUY", 10, 500_00)
+    venue._api.cancel_order_by_client_order_id.return_value = None
+    venue._api.get_order_by_client_order_id.return_value = _broker_order("pending_cancel")
+    venue.cancel_ack("O1")
+    assert venue.orders["O1"].status != "CANCELLED"
+    venue._api.get_order_by_client_order_id.return_value = _broker_order("canceled")
+    evs = venue.poll_fills()
+    assert any(e.kind == "CANCEL_ACK" for e in evs)
+    assert venue.orders["O1"].status == "CANCELLED"
+
+def test_partial_fill_then_cancel_reflects_fill_once(venue):
+    venue.send("O1", "SPY", "BUY", 10, 500_00)
+    venue._api.get_order_by_client_order_id.return_value = _broker_order(
+        "partially_filled", "5", "500.00")
+    evs = venue.poll_fills()
+    assert any(e.kind == "FILL" for e in evs)
+    assert venue.orders["O1"].cum_qty == 5
+    venue._api.get_order_by_client_order_id.return_value = _broker_order(
+        "cancelled", "5", "500.00")
+    evs2 = venue.poll_fills()
+    assert any(e.kind == "CANCEL_ACK" for e in evs2)
+    assert not any(e.kind == "FILL" for e in evs2)
+    assert venue.orders["O1"].cum_qty == 5
+    assert venue.orders["O1"].status == "CANCELLED"
+    assert venue.poll_fills() == []
+
+def test_unknown_broker_status_fails_closed(venue):
+    venue.send("O1", "SPY", "BUY", 10, 500_00)
+    venue._api.get_order_by_client_order_id.return_value = _broker_order("mystery_status")
+    assert venue.poll_fills() == []
+    assert venue.snapshot() is None
+
+def test_incomplete_read_does_not_mutate_state(venue):
+    venue.send("O1", "SPY", "BUY", 10, 500_00)
+    venue._api.get_order_by_client_order_id.return_value = _broker_order(
+        "filled", "10", "500.00")
+    venue._api.get_account.side_effect = RuntimeError("api down")
+    cash_before = venue.cash
+    pos_before = dict(venue.positions)
+    assert venue.poll_fills() == []
+    assert venue.cash == cash_before
+    assert venue.positions == pos_before
+    assert venue.orders["O1"].cum_qty == 0
+
+def test_duplicate_broker_poll_idempotent(venue):
+    venue.send("O1", "SPY", "BUY", 10, 500_00)
+    venue._api.get_order_by_client_order_id.return_value = _broker_order(
+        "filled", "10", "500.00")
+    first = venue.poll_fills()
+    second = venue.poll_fills()
+    assert len(first) == 1 and second == []

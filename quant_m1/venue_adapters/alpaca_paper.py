@@ -15,6 +15,9 @@ SAFETY CONTRACT:
   notionals, never delta_qty * latest_average_price.
 - A broker snapshot is either complete or unavailable (None). Mandatory read
   failures are never swallowed and never permanently disable the adapter.
+- Snapshot is ATOMIC: all broker data is staged and validated before any local
+  mutation; a later invalid order leaves local state untouched. Non-finite
+  broker prices are rejected as an invalid snapshot.
 
 REQUIREMENTS: pip install alpaca-py
 
@@ -24,12 +27,12 @@ ENVIRONMENT (Colab Secrets or shell):
 """
 from __future__ import annotations
 
+import math
 import os
 from dataclasses import dataclass, field
 
 from ..core import Money, Shares, ceil_bps
 from ..venue import ExecEvent, VenueOrder
-
 
 def _require_paper_env() -> tuple[str, str]:
     key = os.environ.get("ALPACA_API_KEY", "")
@@ -41,14 +44,12 @@ def _require_paper_env() -> tuple[str, str]:
         )
     return key, secret
 
-
 # Broker status normalization. Unknown statuses fail closed (None).
 _OPEN_STATUSES = frozenset({
     "new", "accepted", "pending_new", "held", "accepted_for_bidding",
     "done_for_day", "stopped", "pending_review", "calculated",
 })
 _TERMINAL_CANCEL = frozenset({"canceled", "cancelled"})
-
 
 def _broker_status(raw: object) -> str | None:
     """Normalize a broker status string. Return None for unknown statuses."""
@@ -73,13 +74,11 @@ def _broker_status(raw: object) -> str | None:
         return "open"
     return None
 
-
 def _cumulative_totals(cum_qty: int, avg_usd: float, cost_bps: int) -> tuple[int, int]:
     """Exact cumulative notional and cost in integer cents."""
     notional = int(round(cum_qty * avg_usd * 100))
     cost = ceil_bps(notional, cost_bps)
     return notional, cost
-
 
 @dataclass
 class AlpacaPaperVenue:
@@ -133,6 +132,21 @@ class AlpacaPaperVenue:
         self._ensure_api()
         account = self._api.get_account()
         self.cash = int(round(float(account.cash) * 100))
+
+    def _read_positions_staged(self) -> dict[str, int]:
+        """Stage broker positions WITHOUT mutating local state."""
+        positions = self._api.get_all_positions()
+        net: dict[str, int] = {}
+        for p in positions:
+            qty = int(float(p.qty))
+            if qty != 0:
+                net[p.symbol] = qty
+        return net
+
+    def _read_cash_staged(self) -> int:
+        """Stage broker cash WITHOUT mutating local state."""
+        account = self._api.get_account()
+        return int(round(float(account.cash) * 100))
 
     def _next_eid(self) -> str:
         self._eid += 1
@@ -217,7 +231,8 @@ class AlpacaPaperVenue:
                 avg_usd = float(avg_raw)
             except (TypeError, ValueError):
                 return None
-            if avg_usd <= 0:
+            # Reject non-finite broker prices (NaN/inf) as invalid snapshot.
+            if not math.isfinite(avg_usd) or avg_usd <= 0:
                 return None
         else:
             avg_usd = vo.price / 100.0
@@ -417,29 +432,39 @@ class AlpacaPaperVenue:
     # ---------------------------------------------------------- snapshot
 
     def snapshot(self) -> dict | None:
-        """Complete-or-None broker snapshot.
+        """Complete-or-None broker snapshot, ATOMIC.
 
         Every mandatory read (account cash, broker positions, every known
-        order's current broker status) must succeed. Any failure returns None
-        without reporting complete=True and without using stale local values
-        as fresh broker state. A transient failure does not latch the adapter
-        off; a later successful read restores a valid snapshot.
+        order's current broker status) must succeed AND validate before ANY
+        local mutation. All broker data is staged first; if any order is
+        invalid or any price non-finite, returns None with local state
+        untouched. A transient failure does not latch the adapter off; a later
+        successful read restores a valid snapshot.
         """
         if not self.present or not self.snapshot_available:
             return None
         self._ensure_api()
+        # Stage all reads without mutating local state.
         try:
-            self._sync_positions()
-            self._sync_cash()
+            staged_positions = self._read_positions_staged()
+            staged_cash = self._read_cash_staged()
             broker_orders = self._read_all_broker_orders()
         except Exception:
             return None
 
+        # Validate EVERY order before committing anything.
+        staged_orders: dict[str, tuple] = {}
         for oid, vo in self.orders.items():
             p = self._parse_broker_order(vo, broker_orders[oid])
             if p is None:
                 return None
-            status, cum_qty, _avg, new_notional, new_cost, _dq, _dn, _dc = p
+            staged_orders[oid] = p
+
+        # Commit phase: all reads validated, now mutate local state atomically.
+        self.positions = staged_positions
+        self.cash = staged_cash
+        for oid, vo in self.orders.items():
+            status, cum_qty, _avg, new_notional, new_cost, _dq, _dn, _dc = staged_orders[oid]
             vo.cum_qty = cum_qty
             vo.filled_notional = new_notional
             vo.filled_cost = new_cost

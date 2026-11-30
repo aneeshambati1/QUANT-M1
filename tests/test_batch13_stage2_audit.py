@@ -3,23 +3,28 @@ from __future__ import annotations
 
 import pandas as pd
 import pytest
+import exchange_calendars as xcals
 
 from quant_m1.data.risk_inputs import bars_from_rows
 from quant_m1.meta.state import MarketState
 from quant_m1.meta.policy import decide
 from scripts.audit_risk_inputs import build_audit_report, CAVEATS
 
+CAL = xcals.get_calendar("XNYS")
+
 
 def _rows(n=30, volume=1_000_000.0):
-    days = pd.bdate_range("2026-09-01", periods=n)
+    sessions = [d.date().isoformat() for d in
+                CAL.sessions_in_range("2026-09-01", "2026-11-27")][:n]
     out, c = [], 100.0
-    for d in days:
+    for d in sessions:
+        ts = pd.Timestamp(d).tz_localize("America/New_York")
+        close_utc = CAL.session_close(pd.Timestamp(d)).tz_convert("UTC")
         o = c * 1.001
         h, l = max(o, c) * 1.01, min(o, c) * 0.99
-        ts = d.replace(hour=21).tz_localize("UTC")
         out.append({"ts": ts.isoformat(), "open": o, "high": h, "low": l,
                     "close": c, "volume": volume,
-                    "known_at": (ts + pd.Timedelta(minutes=5)).isoformat()})
+                    "known_at": (close_utc + pd.Timedelta(minutes=5)).isoformat()})
         c *= 1.0005
     return out
 
@@ -30,7 +35,10 @@ def _bars_by_sym(n=30):
 
 
 def _decision(n=30):
-    return (pd.Timestamp(_rows(n=n)[-1]["ts"]) + pd.Timedelta(hours=1)).isoformat()
+    last = _rows(n=n)[-1]["ts"]
+    d = pd.Timestamp(last).tz_convert("UTC").date().isoformat()
+    close = CAL.session_close(pd.Timestamp(d)).tz_convert("UTC")
+    return (close + pd.Timedelta(hours=1)).isoformat()
 
 
 class TestAuditReport:

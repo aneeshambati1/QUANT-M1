@@ -13,6 +13,11 @@ Causal convention:
 - Marks and simulated fills use close[i], a next-session close proxy.
 - Predictive outcomes mature at fill session + horizon, never immediately.
 
+Batch 1: adaptive_blend controls the influence of validated adaptive family
+weights. Adaptive statistics update ONLY from matured, after-cost paired
+outcomes under the prediction-time regime, deduplicated by observation id.
+The experimental sleeve-observation pathway is gated OFF by default.
+
 Unmeasured risk inputs (liquidity, data age, disagreement) are None, meaning
 genuine UNKNOWN. They are never fabricated as perfect values.
 
@@ -37,6 +42,7 @@ from quant_m1.universe import etf_instruments
 from quant_m1.meta.state import MarketState
 from quant_m1.meta.contribution import ContributionTracker
 from quant_m1.meta.maturity import MaturityQueue
+from quant_m1.meta.adaptive import AdaptiveFamilyWeights
 from quant_m1.allocate.cost_aware import cost_aware_allocator
 from quant_m1.orchestrator.paper_loop import run_paper_session
 from quant_m1.portfolio.covariance import ledoit_wolf_constant_correlation
@@ -53,10 +59,12 @@ from quant_m1.research.survivor_factors import (
 )
 
 MODEL_IDS = ["momentum_21", "reversal_5"]
+MODEL_FAMILY_MAP = {"momentum_21": "momentum", "reversal_5": "reversal"}
 AUTHORITY_NOTE = "No model has earned positive authority"
 TRADING_DAYS = 252
 EXECUTION_PRICE_SOURCE = "next_session_close_proxy"
 OUTCOME_STORE_NAME = "outcomes.json"
+ADAPTIVE_STATE_NAME = "adaptive_state.json"
 MIN_SURVIVOR_ROWS = 12
 
 def load_panel(path: str) -> pd.DataFrame:
@@ -167,6 +175,22 @@ def current_weights(ledger, prices: dict, symbols: list) -> np.ndarray:
         weights /= weights.sum()
     return weights
 
+def _blend_adaptive(base_weights: dict, adaptive_weights: dict,
+                    adaptive_blend: float) -> dict:
+    """Blend survivor-selected family weights with adaptive family weights."""
+    if adaptive_blend <= 0:
+        return dict(base_weights)
+    keys = set(base_weights) | set(adaptive_weights)
+    blended = {
+        k: (1.0 - adaptive_blend) * base_weights.get(k, 0.0)
+        + adaptive_blend * adaptive_weights.get(k, 0.0)
+        for k in keys
+    }
+    total = sum(blended.values())
+    if total <= 0:
+        return dict(base_weights)
+    return {k: v / total for k, v in blended.items()}
+
 def run_simulation(
     panel: pd.DataFrame,
     *,
@@ -181,6 +205,7 @@ def run_simulation(
     survivor_path: str | None = "evidence/survivor_factors.csv",
     blend_alpha: float = 0.5,
     adaptive_blend: float = 0.5,
+    enable_sleeve_observations: bool = False,
 ) -> dict:
     if isinstance(cash, bool) or not isinstance(cash, int) or cash <= 0:
         raise ValueError("cash must be positive integer cents")
@@ -196,6 +221,9 @@ def run_simulation(
 
     if not math.isfinite(blend_alpha) or not 0.0 <= blend_alpha <= 1.0:
         raise ValueError("blend_alpha must be finite and in [0, 1]")
+
+    if not math.isfinite(adaptive_blend) or not 0.0 <= adaptive_blend <= 1.0:
+        raise ValueError("adaptive_blend must be finite and in [0, 1]")
 
     if not isinstance(panel, pd.DataFrame):
         raise TypeError("panel must be a pandas DataFrame")
@@ -259,6 +287,10 @@ def run_simulation(
     outcome_store_path = os.path.join(workdir, OUTCOME_STORE_NAME)
     outcome_queue = MaturityQueue.load(outcome_store_path)
 
+    # Deterministic adaptive state path. Restored state is chronology-guarded.
+    adaptive_state_path = os.path.join(workdir, ADAPTIVE_STATE_NAME)
+    adaptive = AdaptiveFamilyWeights.load(adaptive_state_path)
+
     # Survivor factors are loaded once (monthly data, UTC-normalized).
     survivors = _load_survivors_safe(survivor_path)
     survivor_active = survivors is not None and len(survivors) > 0
@@ -271,6 +303,7 @@ def run_simulation(
     policy_blocks = 0
     intents_total = 0
     matured_total = 0
+    adaptive_updates_total = 0
 
     # Initial decision prices are the previous session's close.
     prev_prices = {
@@ -347,11 +380,18 @@ def run_simulation(
             market_state, survivor_rep, blend_alpha=blend_alpha
         )
 
+        # Blend in validated adaptive family weights for the prediction regime.
+        regime_now = market_state.regime.value
+        adaptive_weights = adaptive.family_weights(regime_now)
+        combined_weights = _blend_adaptive(
+            selector_weights, adaptive_weights, adaptive_blend
+        )
+
         # Carry is not computable from a price-only panel: reported unavailable,
         # never fabricated.
         available = {"momentum": True, "reversal": True, "carry": False}
         effective_family_weights = renormalize_available(
-            selector_weights, available
+            combined_weights, available
         )
         signal_families = {
             "momentum": ["momentum_21"],
@@ -397,9 +437,17 @@ def run_simulation(
             outcome_store_path=outcome_store_path,
             execution_as_of=execution_date.isoformat(),
             execution_price_source=EXECUTION_PRICE_SOURCE,
+            adaptive=adaptive,
+            model_family_map=MODEL_FAMILY_MAP,
+            adaptive_as_of=execution_date.isoformat(),
         )
         report = session_report.step
         matured_total += len(session_report.matured)
+
+        # Persist adaptive state only when validated matured observations moved it.
+        if session_report.adaptive_updated:
+            adaptive_updates_total += len(session_report.adaptive_updated)
+            adaptive.save(adaptive_state_path)
 
         nav = ledger.state.nav()
         cash_value = (
@@ -447,6 +495,7 @@ def run_simulation(
                 "note": report.note,
                 "survivor_active": survivor_rep is not None,
                 "selector_weights": effective_family_weights,
+                "adaptive_updated": len(session_report.adaptive_updated),
             }
         )
 
@@ -526,6 +575,11 @@ def run_simulation(
         "predictive_attribution": "delayed_paired_horizon",
         "survivor_wiring": survivor_active,
         "blend_alpha": blend_alpha,
+        "adaptive_blend": adaptive_blend,
+        "adaptive_state_path": adaptive_state_path,
+        "adaptive_updates_this_run": adaptive_updates_total,
+        "adaptive_snapshot": adaptive.snapshot(),
+        "sleeve_observations_enabled": bool(enable_sleeve_observations),
     }
 
     daily.to_csv(os.path.join(workdir, "daily.csv"))
@@ -566,6 +620,14 @@ def format_report(result: dict) -> str:
         (
             f"Survivor wiring: {summary.get('survivor_wiring', False)} "
             f"(alpha={summary.get('blend_alpha', 0):.2f})"
+        ),
+        (
+            f"Adaptive blend: {summary.get('adaptive_blend', 0):.2f} "
+            f"(updates={summary.get('adaptive_updates_this_run', 0)})"
+        ),
+        (
+            f"Sleeve observations: "
+            f"{summary.get('sleeve_observations_enabled', False)} (gated)"
         ),
         f"Decision information cutoff: {summary['decision_information_lag']}",
         f"Execution price: {summary['execution_price_lag']}",
@@ -633,6 +695,10 @@ def format_report(result: dict) -> str:
                 "indicators only; not directly tradeable."
             ),
             (
+                "- Adaptive weights learn only from matured after-cost outcomes; "
+                "insufficient evidence stays near pre-registered priors."
+            ),
+            (
                 "- Phase 2 SE path remains disabled pending null-suite pass "
                 "and owner approval."
             ),
@@ -657,6 +723,9 @@ def main() -> None:
     parser.add_argument("--band-frac", type=float, default=0.25)
     parser.add_argument("--survivor-path", default="evidence/survivor_factors.csv")
     parser.add_argument("--blend-alpha", type=float, default=0.5)
+    parser.add_argument("--adaptive-blend", type=float, default=0.5)
+    parser.add_argument("--enable-sleeve-observations", action="store_true",
+                        default=False)
 
     args = parser.parse_args()
     panel = load_panel(args.panel)
@@ -671,6 +740,8 @@ def main() -> None:
         band_frac=args.band_frac,
         survivor_path=args.survivor_path,
         blend_alpha=args.blend_alpha,
+        adaptive_blend=args.adaptive_blend,
+        enable_sleeve_observations=args.enable_sleeve_observations,
     )
 
     print(format_report(result))

@@ -59,7 +59,6 @@ EXECUTION_PRICE_SOURCE = "next_session_close_proxy"
 OUTCOME_STORE_NAME = "outcomes.json"
 MIN_SURVIVOR_ROWS = 12
 
-
 def load_panel(path: str) -> pd.DataFrame:
     """Load and validate a close-price panel."""
     close = pd.read_csv(path, index_col=0, parse_dates=True)
@@ -83,7 +82,6 @@ def load_panel(path: str) -> pd.DataFrame:
         raise ValueError("panel timestamps must be increasing")
 
     return close
-
 
 def _load_survivors_safe(path: str | None):
     """Load survivor factors if available; return None otherwise.
@@ -113,13 +111,30 @@ def _load_survivors_safe(path: str | None):
     sf = sf.sort_index()
     return sf if sf.index.is_monotonic_increasing else None
 
-
 def _survivors_before(sf: pd.DataFrame, cutoff) -> pd.DataFrame:
-    """Strict point-in-time filter: survivor timestamp < execution session."""
-    t = pd.Timestamp(cutoff)
-    t = t.tz_localize("UTC") if t.tz is None else t.tz_convert("UTC")
-    return sf.loc[sf.index < t]
+    """Strict point-in-time filter: survivor timestamp < execution session.
 
+    Both the survivor index and the cutoff are normalized to UTC before the
+    strict comparison. Timezone-naive source timestamps are explicitly treated
+    as UTC per the survivor data contract. The returned frame preserves the
+    source index representation. Duplicate or invalid timestamps are rejected.
+    The comparison is never relaxed to <=.
+    """
+    t = pd.Timestamp(cutoff)
+    t_utc = t.tz_localize("UTC") if t.tz is None else t.tz_convert("UTC")
+
+    idx = pd.DatetimeIndex(sf.index)
+    idx_utc = idx.tz_localize("UTC") if idx.tz is None else idx.tz_convert("UTC")
+    if idx_utc.hasnans or idx_utc.has_duplicates:
+        raise ValueError("survivor index contains invalid or duplicate timestamps")
+
+    if not idx_utc.is_monotonic_increasing:
+        order = idx_utc.argsort()
+        sf = sf.iloc[order]
+        idx_utc = idx_utc[order]
+
+    mask = idx_utc < t_utc
+    return sf[mask]
 
 def _nav_cents(ledger, prices: dict) -> int:
     state = ledger.state
@@ -129,14 +144,12 @@ def _nav_cents(ledger, prices: dict) -> int:
         + sum(q * prices[s] for s, q in state.positions.items() if q)
     )
 
-
 def prospective_drawdown_bps(ledger, prices: dict) -> int:
     nav = _nav_cents(ledger, prices)
     peak = max(ledger.state.peak_nav, nav)
     if peak <= 0:
         return 0
     return (peak - nav) * 10_000 // peak
-
 
 def current_weights(ledger, prices: dict, symbols: list) -> np.ndarray:
     nav = _nav_cents(ledger, prices)
@@ -153,7 +166,6 @@ def current_weights(ledger, prices: dict, symbols: list) -> np.ndarray:
     if weights.sum() > 1.0:
         weights /= weights.sum()
     return weights
-
 
 def run_simulation(
     panel: pd.DataFrame,
@@ -520,7 +532,6 @@ def run_simulation(
 
     return {"daily": daily, "summary": summary, "system": sx}
 
-
 def format_report(result: dict) -> str:
     summary = result["summary"]
     baselines = summary["baselines"]
@@ -635,7 +646,6 @@ def format_report(result: dict) -> str:
 
     return "\n".join(lines)
 
-
 def main() -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument("--panel", default="evidence/panel_real_v1.csv")
@@ -668,7 +678,6 @@ def main() -> None:
         "Daily ledger: "
         f"{os.path.join(result['summary']['workdir'], 'daily.csv')}"
     )
-
 
 if __name__ == "__main__":
     main()

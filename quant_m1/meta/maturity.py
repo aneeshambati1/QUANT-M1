@@ -9,6 +9,11 @@ explicitly so T+1 sale receivables are not lost from paired valuation.
 
 This module performs measurement only. It grants no authority and routes no
 orders.
+
+Batch 1 (D1.2): each pending outcome may carry a prediction_regime capturing
+the market regime known when the prediction was generated. It is persisted and
+returned on maturation so adaptive learning updates the correct regime stats.
+Old records without the field default conservatively to "unknown".
 """
 from __future__ import annotations
 
@@ -21,16 +26,13 @@ from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from typing import Any, Mapping
 
-
 SCHEMA_VERSION = 1
 _PENDING = "pending"
 _MATURED = "matured"
 _INVALID = "invalid"
 
-
 def _is_int(value: Any) -> bool:
     return isinstance(value, int) and not isinstance(value, bool)
-
 
 def _utc_timestamp(value: Any) -> str:
     if not isinstance(value, str) or not value.strip():
@@ -42,7 +44,6 @@ def _utc_timestamp(value: Any) -> str:
     if parsed.tzinfo is None or parsed.utcoffset() is None:
         raise ValueError("timestamp must be timezone-aware")
     return parsed.astimezone(timezone.utc).isoformat()
-
 
 def _validate_marks(marks: Mapping[str, int], *, required=()) -> dict[str, int]:
     if not isinstance(marks, Mapping):
@@ -58,7 +59,6 @@ def _validate_marks(marks: Mapping[str, int], *, required=()) -> dict[str, int]:
     if missing:
         raise ValueError(f"missing marks: {missing}")
     return out
-
 
 def _validate_book(book: Any) -> dict:
     if not isinstance(book, Mapping):
@@ -98,7 +98,6 @@ def _validate_book(book: Any) -> dict:
         "receivables": clean_receivables,
     }
 
-
 def book_nav(book: Mapping, marks: Mapping[str, int]) -> int:
     """Value settled cash, unsettled receivables, and marked positions."""
     clean_book = _validate_book(book)
@@ -114,14 +113,12 @@ def book_nav(book: Mapping, marks: Mapping[str, int]) -> int:
         )
     )
 
-
 def _valid_book(book: Any) -> bool:
     try:
         _validate_book(book)
         return True
     except (TypeError, ValueError):
         return False
-
 
 def _validate_record(record: Any) -> dict:
     if not isinstance(record, Mapping):
@@ -183,6 +180,10 @@ def _validate_record(record: Any) -> dict:
     if not isinstance(price_source, str) or not price_source:
         raise ValueError("price_source must be a non-empty string")
 
+    prediction_regime = record.get("prediction_regime", "unknown")
+    if not isinstance(prediction_regime, str) or not prediction_regime.strip():
+        prediction_regime = "unknown"
+
     status = record["status"]
     value = record["value"]
     matured_date = record["matured_trade_date"]
@@ -222,12 +223,12 @@ def _validate_record(record: Any) -> dict:
         "starting_nav_cents": starting_nav,
         "entry_marks": entry_marks,
         "price_source": price_source,
+        "prediction_regime": prediction_regime,
         "status": status,
         "value": None if value is None else float(value),
         "matured_trade_date": matured_date,
         "limitation": limitation,
     }
-
 
 @dataclass
 class MaturityQueue:
@@ -260,6 +261,7 @@ class MaturityQueue:
         entry_marks: Mapping[str, int] | None = None,
         execution_as_of: str | None = None,
         price_source: str = "session_close_proxy",
+        prediction_regime: str = "unknown",
     ) -> bool:
         candidate = _validate_record(
             {
@@ -279,6 +281,7 @@ class MaturityQueue:
                 "starting_nav_cents": starting_nav_cents,
                 "entry_marks": dict(entry_marks or {}),
                 "price_source": price_source,
+                "prediction_regime": prediction_regime,
                 "status": _PENDING,
                 "value": None,
                 "matured_trade_date": None,

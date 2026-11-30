@@ -40,10 +40,12 @@ class TestIngest:
         arch = MultiSourceArchive(str(tmp_path / "arch.json"))
         f = _fetcher_factory()
         ingest_ohlcv(arch, ["SPY"], "test", f)
-        # Mutate one close -> drift on re-ingest.
+        # Scale the WHOLE bar so OHLC integrity holds; close changes -> drift.
         def mutated(sym):
             rows = f(sym)
-            rows[10]["close"] *= 1.5
+            r = rows[10]
+            for k in ("open", "high", "low", "close"):
+                r[k] *= 1.5
             return rows
         counts, _ = ingest_ohlcv(arch, ["SPY"], "test", mutated)
         assert counts["DRIFT"] >= 1

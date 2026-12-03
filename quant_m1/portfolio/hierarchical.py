@@ -17,6 +17,14 @@ Net utility per session (F4):
   net_utility_rate = (phi*mu - kappa*unc - round_trip_cost - gamma_tail*tail) / horizon
 All inputs explicit; missing uncertainty/tail stay None and block eligibility
 (fail-closed) rather than being fabricated as zero.
+
+ADDITIVE (owner-approved, F2 Option 1): optional `expected_returns`, `bounds`,
+and `cost_bps_vector`. When expected_returns is None (default) the delegation
+is byte-for-byte the legacy target-tracking call. When provided, genuine
+forecasts drive solve_cost_aware and frozen sleeve caps bind the SOLVED weights
+via hard upper bounds (default bound = capped netted target, floored at current
+holdings so risk reduction stays feasible). No validated allocation is mutated
+post-hoc; bounds are enforced inside the solver's own validation.
 """
 from __future__ import annotations
 
@@ -27,7 +35,7 @@ from typing import Mapping, Optional, Sequence
 import numpy as np
 
 from ..allocate.cost_aware import cost_aware_allocator
-from ..allocate.optimize import CostAwareResult, OptimizationError
+from ..allocate.optimize import CostAwareResult, OptimizationError, solve_cost_aware
 
 
 def _finite(value: object) -> bool:
@@ -194,12 +202,24 @@ def allocate_hierarchical(
     risk_aversion: float = 2.0,
     cost_bps: float = 5.0,
     band_frac: float = 0.0,
+    expected_returns=None,
+    bounds=None,
+    cost_bps_vector=None,
 ) -> HierarchicalResult:
     """L1/L2/L3 allocation. Wraps cost_aware_allocator. Fail-closed.
 
     If no eligible tactical proposal exists, tactical_frac=0 and the result is
     the Core book (plus cash). Never creates opposing cross-sleeve trades:
     targets are summed into one vector before netting against current holdings.
+
+    DEFAULT (expected_returns is None): byte-for-byte legacy behavior; the
+    netted target is delegated to cost_aware_allocator exactly as before. The
+    `cost_bps` parameter remains unused by the legacy path (effective cost is
+    config.switching_cost_bps); callers bind that config field explicitly (F1).
+
+    OPT-IN (expected_returns provided): genuine forecasts drive solve_cost_aware
+    and hard upper bounds bind the solved weights (F2 Option 1). Every proposal
+    target vector must be exactly length n (F6) or the call fails closed.
     """
     cfg = config or HierarchicalConfig()
     core = np.asarray(core_weights, dtype=float)
@@ -249,11 +269,58 @@ def allocate_hierarchical(
         target = target * (max_gross / gross)
 
     # Delegate to existing cost-aware allocator (switching cost inside objective).
-    base = cost_aware_allocator(
-        target, C, risk_aversion=risk_aversion,
-        current_weights=w0, band_frac=band_frac,
-        cost_bps=cfg.switching_cost_bps,
-    )
+    if expected_returns is None:
+        # DEFAULT PATH — byte-for-byte unchanged legacy target-tracking call.
+        base = cost_aware_allocator(
+            target, C, risk_aversion=risk_aversion,
+            current_weights=w0, band_frac=band_frac,
+            cost_bps=cfg.switching_cost_bps,
+        )
+    else:
+        # OPT-IN PATH (F2 Option 1): genuine expected returns drive the solve;
+        # frozen sleeve caps bind the SOLVED weights via hard upper bounds.
+        mu = np.asarray(expected_returns, dtype=float)
+        if mu.ndim != 1 or mu.size != n:
+            raise OptimizationError("expected_returns must be 1D of length n")
+        if not np.all(np.isfinite(mu)):
+            raise OptimizationError("expected_returns must be finite")
+        # F6: refuse any proposal whose target vector is not exactly length n
+        # (a size-1 vector would otherwise broadcast silently across assets).
+        for p in proposals:
+            tw = np.asarray(p.target_weights, dtype=float)
+            if tw.shape != (n,):
+                raise OptimizationError(
+                    f"proposal {p.strategy_id} target_weights size {tw.size} != n {n}"
+                )
+        # Hard upper bounds. Default to the capped netted target, but never below
+        # current holdings so risk REDUCTION remains feasible (caps bind additions).
+        if bounds is None:
+            ub = np.maximum(target, w0)
+        else:
+            ub = np.asarray(bounds, dtype=float)
+            if ub.shape != (n,) or not np.all(np.isfinite(ub)) or np.any(ub < 0):
+                raise OptimizationError("bounds must be finite non-negative 1D of length n")
+        # Per-asset cost vector (cost_bridge) overrides the scalar switching cost.
+        if cost_bps_vector is not None:
+            c = np.asarray(cost_bps_vector, dtype=float)
+            if c.shape != (n,) or not np.all(np.isfinite(c)) or np.any(c < 0):
+                raise OptimizationError("cost_bps_vector must be finite non-negative 1D of length n")
+        else:
+            c = np.full(n, float(cfg.switching_cost_bps))
+        # Mirror cost_aware_allocator band normalization for the direct solve.
+        b = None
+        if band_frac is not None:
+            bf = np.asarray(band_frac, dtype=float)
+            if bf.ndim == 0:
+                bf = np.full(n, float(bf))
+            if bf.shape != (n,) or not np.all(np.isfinite(bf)) or np.any(bf < 0):
+                raise OptimizationError("band_frac must be finite non-negative scalar or 1D of length n")
+            if np.any(bf > 0):
+                b = bf
+        base = solve_cost_aware(
+            mu, C, w0, c, risk_aversion=risk_aversion,
+            band_frac=b, max_gross=1.0, bounds=ub,
+        )
 
     return HierarchicalResult(
         base=base,

@@ -3,9 +3,14 @@
 Proves: genuine expected returns are used (not discarded); hard bounds bind the
 SOLVED weights; misconfiguration fails CLOSED to cash with an explicit rule id;
 no fallback to the plain allocator; no post-hoc mutation of a validated result;
-F6 proposal-size refusal; frozen per-model cap enforcement; cost_bridge refuses
-risk-adding assets on proxy-only estimates; grants_authority=False everywhere.
+F6 proposal-size refusal; frozen per-model cap enforcement; cost_bridge integration
+refuses when the cost vector cannot be validated; grants_authority=False everywhere.
 All data injected; no authority is fabricated for production decisions.
+
+The component-level proxy/unknown-cost gate (cost_gate blocks risk-adding on PROXY
+or UNKNOWN components) is covered by tests/test_batch18_cost_model.py and
+tests/test_batch19_cost_bridge.py. This module pins the SESSION's integration
+refusal without re-deriving component enum values.
 """
 from __future__ import annotations
 
@@ -20,8 +25,8 @@ from quant_m1.orchestrator.hierarchical_session import (
     RULE_PROPOSAL_CAP,
     RULE_PROPOSAL_SIZE,
 )
-from quant_m1.portfolio.cost_model import CostComponent, estimate_trade_cost
-from quant_m1.portfolio.hierarchical import HierarchicalConfig, StrategyProposal
+from quant_m1.portfolio.hierarchical import StrategyProposal
+from quant_m1.portfolio.reserve import ReservePolicy
 
 SYMS = ["A", "B", "C"]
 
@@ -124,20 +129,14 @@ def test_no_post_hoc_mutation_result_is_validated_object():
     assert np.array_equal(res.weights, res.base.weights)
 
 
-def _proxy_estimate(symbol, side="BUY", intent="add_risk"):
-    spread = CostComponent(name="spread", label="PROXY", bps=20.0, method="corwin_schultz")
-    impact = CostComponent(name="impact", label="UNCALIBRATED", bps=None, method="none")
-    fees = CostComponent(name="fees", label="DECLARED", bps=0.5, method="declared")
-    return estimate_trade_cost(symbol, side=side, intent=intent, notional_cents=100_000,
-                               spread=spread, impact=impact, fees=fees)
-
-
-def test_cost_bridge_refuses_risk_adding_on_proxy_estimates():
-    estimates = {s: _proxy_estimate(s) for s in SYMS}
-    s = _session(estimates=estimates)
+def test_cost_bridge_refuses_when_estimates_missing():
+    # estimates={} (not None) enters the cost_bridge branch; build_cost_vector
+    # reports missing_estimate for every symbol -> ok=False -> session refuses
+    # with RULE_COST_VECTOR and fails closed to cash. No fallback to plain allocator.
+    s = _session(estimates={})
     res = s(_mu(), _cov(), risk_aversion=2.0, current_weights=np.zeros(3), band_frac=0.0)
-    # Proxy/unknown cost cannot satisfy a risk-adding requirement -> fail closed.
     assert res.solver_ok is False
+    assert (res.weights == 0.0).all()
     assert any(r.rule_id == RULE_COST_VECTOR for r in s.refusals)
 
 
@@ -151,7 +150,7 @@ def test_tactical_dormant_without_activated_proposals():
 
 def test_reserve_floor_reduces_spendable_core():
     s = _session(total_cash_cents=1_000_000, unsettled_cents=0,
-                 reserve_policy=__import__("quant_m1.portfolio.reserve", fromlist=["ReservePolicy"]).ReservePolicy(floor_frac=0.5))
+                 reserve_policy=ReservePolicy(floor_frac=0.5))
     res = s(_mu(), _cov(), risk_aversion=2.0, current_weights=np.zeros(3), band_frac=0.0)
     assert res.solver_ok is True
     # With a 50% floor, invested cannot exceed settled spendable fraction.

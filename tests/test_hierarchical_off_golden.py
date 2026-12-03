@@ -3,13 +3,18 @@
 Two layers:
   1. ALWAYS-RUN (offline, injected data): the F5 partial binding at the default
      cost_bps is byte-identical to the legacy direct allocator; a non-default
-     cost_bps moves the optimizer assumption (F5 fix works); and run_paper_session
-     with the OFF-path binding reproduces the legacy blocked/cash report when
-     trackers have no authority (n=0), exactly as in the measured soak.
+     cost_bps moves the optimizer assumption (F5 fix works).
   2. COLAB-GATED (skipped offline so the suite stays fully offline): re-runs the
      40-day measured soak with the hierarchical path OFF and compares EVERY
      operational field to evidence/paper_soak_v1.json (workdir excluded because
      it is an ephemeral temp path). This is the owner's golden-output requirement.
+
+INVOCATION NOTE: the soak loads warmup history from --start (driver default
+2024-01-01); --days 40 selects the LAST 40 sessions (2026-10-07..2026-12-02).
+Do NOT set --start to the evaluation window start: that truncates warmup and the
+driver correctly raises "panel too short: 40 < 65". The golden test therefore
+omits --start and relies on the driver default, exactly as v1 was produced.
+The comparison assumes the same Dolt clone vintage as v1.
 """
 from __future__ import annotations
 
@@ -66,9 +71,11 @@ def test_off_path_soak_matches_v1_every_operational_field():
         v1 = json.load(fh)
     with tempfile.TemporaryDirectory(prefix="quant_golden_") as td:
         out = os.path.join(td, "soak_off.json")
+        # Omit --start: driver default 2024-01-01 provides warmup history;
+        # --days 40 selects the last 40 sessions, reproducing the v1 period.
         cmd = [
             sys.executable, os.path.join(ROOT, "scripts", "run_paper_soak.py"),
-            "--db-path", DB, "--start", "2026-10-07", "--end", "2026-12-02",
+            "--db-path", DB, "--end", "2026-12-02",
             "--days", "40", "--json-out", out,
         ]
         proc = subprocess.run(cmd, capture_output=True, text=True, timeout=1800)

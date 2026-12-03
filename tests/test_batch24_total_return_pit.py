@@ -82,27 +82,137 @@ class TestTotalReturn:
 
 
 class TestParsers:
+    """Corporate-action parsers pinned to the ATTESTED local Dolt schema.
+
+    Attested 2026-12-03 against /content/stocks:
+      split(act_symbol, ex_date, to_factor, for_factor) PK(act_symbol, ex_date)
+      dividend(act_symbol, ex_date, amount)             PK(act_symbol, ex_date)
+    Parsers must RAISE on anything else. Silent skips are the poison case.
+    """
+
     def test_dividend_parse(self):
         rows = [{"act_symbol": "SPY", "ex_date": "2026-01-15", "amount": 1.75}]
         evts = parse_dividend_rows(rows)
         assert len(evts) == 1
         assert evts[0].amount == 1.75
+        assert evts[0].ex_date == "2026-01-15"
 
-    def test_dividend_skips_bad(self):
-        rows = [{"act_symbol": "", "ex_date": "2026-01-15", "amount": 1.0},
-                {"act_symbol": "X", "ex_date": "", "amount": 1.0}]
-        assert len(parse_dividend_rows(rows)) == 0
+    def test_dividend_decimal_string_accepted(self):
+        rows = [{"act_symbol": "SPY", "ex_date": "2026-01-15", "amount": "1.75000"}]
+        assert parse_dividend_rows(rows)[0].amount == 1.75
 
-    def test_split_parse_from_to(self):
-        rows = [{"act_symbol": "AAPL", "date": "2020-08-31",
-                 "split_from": 1, "split_to": 4}]
+    def test_dividend_empty_symbol_raises(self):
+        rows = [{"act_symbol": "", "ex_date": "2026-01-15", "amount": 1.0}]
+        with pytest.raises(ValueError):
+            parse_dividend_rows(rows)
+
+    def test_dividend_missing_ex_date_raises(self):
+        rows = [{"act_symbol": "X", "ex_date": "", "amount": 1.0}]
+        with pytest.raises(ValueError):
+            parse_dividend_rows(rows)
+
+    def test_dividend_null_amount_raises_never_zero(self):
+        rows = [{"act_symbol": "X", "ex_date": "2026-01-15", "amount": None}]
+        with pytest.raises(ValueError):
+            parse_dividend_rows(rows)
+
+    def test_dividend_negative_amount_raises(self):
+        rows = [{"act_symbol": "X", "ex_date": "2026-01-15", "amount": -1.0}]
+        with pytest.raises(ValueError):
+            parse_dividend_rows(rows)
+
+    def test_dividend_extra_column_raises(self):
+        rows = [{"act_symbol": "X", "ex_date": "2026-01-15", "amount": 1.0,
+                 "pay_date": "2026-02-01"}]
+        with pytest.raises(ValueError):
+            parse_dividend_rows(rows)
+
+    def test_dividend_duplicate_pk_raises(self):
+        rows = [{"act_symbol": "X", "ex_date": "2026-01-15", "amount": 1.0},
+                {"act_symbol": "X", "ex_date": "2026-01-15", "amount": 2.0}]
+        with pytest.raises(ValueError):
+            parse_dividend_rows(rows)
+
+    def test_split_parse_attested_to_for(self):
+        rows = [{"act_symbol": "AAPL", "ex_date": "2020-08-31",
+                 "to_factor": "4.00000", "for_factor": "1.00000"}]
         evts = parse_split_rows(rows)
+        assert len(evts) == 1
+        assert evts[0].symbol == "AAPL"
+        assert evts[0].date == "2020-08-31"
         assert evts[0].ratio == 4.0
 
-    def test_split_parse_ratio_direct(self):
-        rows = [{"act_symbol": "X", "ex_date": "2026-01-01", "ratio": 2.0}]
+    def test_split_reverse_ratio(self):
+        rows = [{"act_symbol": "X", "ex_date": "2026-01-05",
+                 "to_factor": 1.0, "for_factor": 5.0}]
+        assert parse_split_rows(rows)[0].ratio == pytest.approx(0.2)
+
+    def test_split_aapl_both_attested_rows(self):
+        rows = [{"act_symbol": "AAPL", "ex_date": "2014-06-09",
+                 "to_factor": "7.00000", "for_factor": "1.00000"},
+                {"act_symbol": "AAPL", "ex_date": "2020-08-31",
+                 "to_factor": "4.00000", "for_factor": "1.00000"}]
         evts = parse_split_rows(rows)
-        assert evts[0].ratio == 2.0
+        assert [e.ratio for e in evts] == [7.0, 4.0]
+
+    def test_split_legacy_from_to_layout_now_raises(self):
+        rows = [{"act_symbol": "AAPL", "date": "2020-08-31",
+                 "split_from": 1, "split_to": 4}]
+        with pytest.raises(ValueError):
+            parse_split_rows(rows)
+
+    def test_split_legacy_ratio_layout_now_raises(self):
+        rows = [{"act_symbol": "X", "ex_date": "2026-01-01", "ratio": 2.0}]
+        with pytest.raises(ValueError):
+            parse_split_rows(rows)
+
+    def test_split_null_factor_raises(self):
+        rows = [{"act_symbol": "X", "ex_date": "2026-01-05",
+                 "to_factor": None, "for_factor": 1.0}]
+        with pytest.raises(ValueError):
+            parse_split_rows(rows)
+
+    def test_split_zero_for_factor_raises(self):
+        rows = [{"act_symbol": "X", "ex_date": "2026-01-05",
+                 "to_factor": 4.0, "for_factor": 0.0}]
+        with pytest.raises(ValueError):
+            parse_split_rows(rows)
+
+    def test_split_negative_factor_raises(self):
+        rows = [{"act_symbol": "X", "ex_date": "2026-01-05",
+                 "to_factor": -4.0, "for_factor": 1.0}]
+        with pytest.raises(ValueError):
+            parse_split_rows(rows)
+
+    def test_split_bad_date_raises(self):
+        rows = [{"act_symbol": "X", "ex_date": "not-a-date",
+                 "to_factor": 4.0, "for_factor": 1.0}]
+        with pytest.raises(ValueError):
+            parse_split_rows(rows)
+
+    def test_split_duplicate_pk_raises(self):
+        rows = [{"act_symbol": "X", "ex_date": "2026-01-05",
+                 "to_factor": 4.0, "for_factor": 1.0},
+                {"act_symbol": "X", "ex_date": "2026-01-05",
+                 "to_factor": 2.0, "for_factor": 1.0}]
+        with pytest.raises(ValueError):
+            parse_split_rows(rows)
+
+    def test_split_row_count_preserved_no_silent_skips(self):
+        rows = [{"act_symbol": f"S{i}", "ex_date": "2026-01-05",
+                 "to_factor": 2.0, "for_factor": 1.0} for i in range(5)]
+        assert len(parse_split_rows(rows)) == 5
+
+    def test_split_canary_survives_end_to_end(self):
+        """The attested AAPL 4:1 row must remove the -75% artefact."""
+        rows = [{"act_symbol": "AAPL", "ex_date": "2020-08-31",
+                 "to_factor": "4.00000", "for_factor": "1.00000"}]
+        splits = parse_split_rows(rows)
+        c = [499.23, 129.04]
+        d = ["2020-08-28", "2020-08-31"]
+        r = build_total_returns("AAPL", c, d, splits=splits)
+        assert r[0] == pytest.approx((129.04 * 4.0) / 499.23 - 1.0)
+        assert abs(r[0]) < 0.05  # NOT -0.75
 
 
 class TestPITUniverse:

@@ -1,0 +1,45 @@
+{
+  "criteria_results": {
+    "accounting_conservation_violations": 0,
+    "blocked_days_without_rule": 0,
+    "execution_divergence_days": 0
+  },
+  "data_stale_days": 8,
+  "data_unknown_days": 0,
+  "days": 40,
+  "ending_nav_cents": 10000000,
+  "feed_scope_promoted": false,
+  "grants_authority": false,
+  "intents_submitted_total": 0,
+  "limitations": [
+    "PRICE returns only; dividend/split adjustment NOT applied.",
+    "feed_scope UNKNOWN; Dolt price/volume provenance undocumented.",
+    "No quoted spreads; Corwin-Schultz remains a PROXY.",
+    "Execution uses next-session close proxy, not next-open fills.",
+    "Short window has negligible statistical power for edge.",
+    "Sleeve observations remain DISABLED pending signed activation.",
+    "Colab disk is ephemeral; a multi-month soak needs a durable host."
+  ],
+  "mean_liquidity_score": 1.0,
+  "outcomes_matured": 0,
+  "outcomes_pending": 0,
+  "period": ["2026-10-07", "2026-12-02"],
+  "policy_blocked_days": 8,
+  "policy_changed": false,
+  "pre_registered_criteria": [
+    "zero accounting-conservation violations",
+    "zero unresolved execution divergence",
+    "complete decision->order->fill->maturity audit trail",
+    "restart/replay correctness",
+    "every blocked day carries an explicit rule id"
+  ],
+  "skipped_days": 0,
+  "source": "dolt:post-no-preference",
+  "stage": "paper_soak_measured_inputs",
+  "starting_nav_cents": 10000000,
+  "tracker_snapshots": {
+    "momentum_21": {"half_life_obs": 60.0, "horizon_days": 1, "idle": 0, "kappa": 1.0, "lcb": -0.01, "mean": 0.0, "n": 0, "status": "probation", "std": 0.01},
+    "reversal_5": {"half_life_obs": 60.0, "horizon_days": 1, "idle": 0, "kappa": 1.0, "lcb": -0.01, "mean": 0.0, "n": 0, "status": "probation", "std": 0.01}
+  },
+  "workdir": "/tmp/quant_soak_xjbclxg0"
+}

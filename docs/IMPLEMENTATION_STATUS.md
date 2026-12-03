@@ -10,10 +10,19 @@ and defect records. This document records engineering implementation only.
 **Authoritative test count:** the GitHub Actions `tests` workflow at the current
 HEAD. Historical counts in earlier memos are superseded. Local clean-clone
 full-suite runs progressed 709 → 965 → 1036 → 1067 → 1079 → 1102 → 1137 → 1155 →
-1169 passed / 0 failed. Verify CI in the Actions tab; the commits/runs API
-exhibited caching lag during implementation, so local clean-clone runs were used
-as interim evidence. Raw-file fetches also served stale content on several
-occasions — always confirm against a fresh clone, not a cached view.
+1169 → 1192 → **1230** passed / 0 failed. Verify CI in the Actions tab; the
+commits/runs API exhibited caching lag during implementation, so local clean-clone
+runs were used as interim evidence. Raw-file fetches also served stale content on
+several occasions — always confirm against a fresh clone, not a cached view.
+
+**Golden-test CI nuance (Batch 25).** `1230 passed / 0 failed` is the owner Colab
+clean-clone run of 2026-12-03 (184.05s), in which `/content/stocks` was present and
+`tests/test_hierarchical_off_golden.py::test_off_path_soak_matches_v1_every_operational_field`
+therefore EXECUTED and matched `evidence/paper_soak_v1.json` on every operational
+field. Under GitHub Actions that path is absent and the test **SKIPS**; there is no
+committed fixture panel. The expected CI result with the same test set is
+**1229 passed, 1 skipped, 0 failed**. The golden OFF-path match is consequently
+**LOCALLY VERIFIED ONLY — not CI-proven**. See §6.1.
 
 ---
 
@@ -66,6 +75,8 @@ Constitutional invariants preserved throughout and verified by the test suite:
 | 21 | Dolt US-equity adapter + panel audit (measurement grade) | Landed |
 | 22 | Measured liquidity/age → MarketState derivation | Landed |
 | 23 | Paper soak runner on measured Dolt data | Landed |
+| 24 | Causal total-return construction from RAW closes + corporate actions; PIT investable universe | Landed (built, NOT wired; split schema pending local attestation) |
+| 25 | Structural integrity audit; orphan hygiene (HMAC ledger signing, TSMOM); opt-in hierarchical session wiring via the existing `allocator=` injection point; driver fixes F1/F3/F5/F6/F7; additive solver bounds binding frozen caps on solved weights | Landed (1230/0 owner-local; golden match not CI-proven) |
 
 ---
 
@@ -208,6 +219,108 @@ Constitutional invariants preserved throughout and verified by the test suite:
   safety, explicit rule IDs). NOT a profitability test.
 - Output: `evidence/paper_soak_v1.json`.
 
+### Batch 24 — Total returns and PIT universe (BACKFILL; record was missing)
+
+These modules and tests were present at commit `a8e89db` (2026-12-03) but had no
+status row. This section backfills the record. The work is BUILT and TESTED but
+NOT WIRED into any decision path.
+
+- `quant_m1/data/total_return.py` — causal day-by-day TOTAL returns constructed
+  from RAW (unadjusted) closes plus `dividend` and `split` events. The split
+  factor is applied ONLY on the split date. A dividend earned by a holder through
+  the prior close enters on `ex_date`. Non-trading ex-dates roll FORWARD
+  conservatively. Does NOT produce an adjusted price series.
+- `quant_m1/data/pit_universe.py` — `investable_on(date)` using XNYS SESSION
+  counts (not calendar days), `last_seen` cross-check, a staleness limit, and
+  fail-closed behaviour on missing symbol metadata. Bug fixed during the batch:
+  gap counting originally used the symbol's own dates and therefore always
+  returned zero; it must use the exchange calendar.
+- Tests: `tests/test_batch24_total_return_pit.py`.
+
+**Batch 24 caveats (binding):**
+- The `split` table schema is **UNVERIFIED against the local clone**.
+  `parse_split_rows` still guesses three layouts.
+- A DoltHub REMOTE `master` sighting returned
+  `split(act_symbol, ex_date, to_factor, for_factor)` with AAPL 2014-06-09 7:1 and
+  2020-08-31 4:1. This is **CORROBORATING EVIDENCE ONLY**, not local attestation,
+  and the parser is NOT pinned to it.
+- `total_return.py` and `pit_universe.py` are reachable only from
+  `scripts/run_survivor_pit.py` (a harness whose output is explicitly UNUSABLE)
+  and from tests. Neither is reachable from any live decision path.
+- `total_return.py` MUST stay out of every decision path until `parse_split_rows`
+  is pinned to the single verified LOCAL layout with unrecognized rows RAISING.
+  A silently skipped 4:1 split becomes a −75% "return".
+- The soak remains PRICE-returns-only (§7.5 remains true).
+
+### Batch 25 — Structural integrity audit, orphan hygiene, opt-in wiring
+
+Recorded in full in `docs/STRUCTURAL_INTEGRITY_AUDIT.md` (Tasks A + B enumeration
+and classification; interface-pinning findings F1–F7).
+
+**Production changes (all additive; defaults preserve prior behaviour byte-for-byte):**
+- `quant_m1/allocate/optimize.py` — `solve_cost_aware` gains optional
+  `bounds=None` (keyword-only). When `None`, every code path is unchanged. When
+  provided, per-asset upper bounds bind the SOLVED weights inside the solver's
+  own validation; current holdings must remain feasible under the bounds or the
+  solver fails closed. No post-hoc mutation of a validated allocation.
+- `quant_m1/portfolio/hierarchical.py` — `allocate_hierarchical` gains optional
+  `expected_returns=None`, `bounds=None`, `cost_bps_vector=None`.
+  `expected_returns=None` reproduces the legacy target-tracking delegation
+  exactly. When supplied, genuine forecasts drive `solve_cost_aware` and hard
+  upper bounds apply (default bound = capped netted target, floored at current
+  holdings so risk REDUCTION stays feasible). Every proposal target vector must
+  be exactly length `n` or the call fails closed.
+- `quant_m1/orchestrator/hierarchical_session.py` — **NEW**. Opt-in session
+  allocator injected through the EXISTING `run_paper_session(allocator=...)`
+  parameter. Composes reserve-aware Core, genuine expected returns, hard sleeve
+  caps on solved weights, optional `cost_bridge` gating using the netted target
+  as `target_hint`, and a full decision audit. Fails CLOSED to cash on
+  misconfiguration; every refusal carries an explicit rule id; never falls back
+  to the plain allocator; never mutates a validated allocation post-hoc;
+  `grants_authority=False`.
+- `scripts/run_paper_soak.py` — driver-side fixes:
+  - **F1** binds `HierarchicalConfig.switching_cost_bps` explicitly (the
+    `allocate_hierarchical` `cost_bps` parameter is dead; the effective cost is
+    the config field).
+  - **F3** explicit symbol-identity verification against `sorted(prices.keys())`,
+    never length-only.
+  - **F5** `cost_bps` bound into the injected allocator via `functools.partial`,
+    so `--cost-bps` moves the optimizer assumption and the execution charge
+    together.
+  - **F6** every `StrategyProposal.target_weights` size validated `== n`; refuse
+    on mismatch (a size-1 vector would otherwise broadcast silently).
+  - **F7** `model_signals` passed as 1D arrays in sorted-symbol order instead of
+    dicts, removing the latent dict → `TypeError` trap that would surface once
+    model authority became positive.
+  - Adds opt-in `--hierarchical`, `--core-weights`, `--reserve-floor-frac`.
+    Default OFF reproduces `paper_soak_v1.json`.
+
+**Tests added (4 files, 38 test items; 1192 → 1230):**
+- `tests/test_ledger_sign.py` — HMAC signing; previously ZERO test references
+  (security-relevant orphan). Pins the limitation that only
+  `seq`/`kind`/`prev_hash`/`body` are signed; extra fields are unsigned.
+- `tests/test_tsmom.py` — previously ZERO test references; includes a future-data
+  perturbation causality test.
+- `tests/test_hierarchical_session.py` — fail-closed rule ids, hard bounds, F6
+  refusal, no post-hoc mutation, cost-bridge refusal path, reserve floor,
+  tactical dormancy.
+- `tests/test_hierarchical_off_golden.py` — always-run F5 binding-equivalence
+  layer plus the Colab-gated soak-vs-v1 golden (see §6.1 for CI status).
+
+**Files deliberately UNTOUCHED:** `quant_m1/orchestrator/cycle.py` and
+`quant_m1/orchestrator/paper_loop.py` are BYTE-IDENTICAL.
+`quant_m1/allocate/cost_aware.py`, `quant_m1/orchestrator/hierarchical_cycle.py`
+and `quant_m1/orchestrator/execution.py` are unchanged. All frozen research
+artefacts are unchanged.
+
+**NOT wired in Batch 25 (blockers respected; nothing coded around):**
+`portfolio/exits.py` and `portfolio/rotation.py` (hooks; exits additionally
+DATA-blocked on measured `expected_remaining_return` and executable prices);
+sleeve activation (GOVERNANCE, §9 unsigned); Phase 2 promotion/probe (GOVERNANCE,
+frozen v4 3/6 null-suite); quoted spreads and the per-symbol characteristics
+panel (DATA). The driver supplies no cost estimates, so the `cost_bridge` vector
+path is exercised only when estimates are injected.
+
 ---
 
 ## 4. Verified Invariants (test-backed)
@@ -233,6 +346,27 @@ Constitutional invariants preserved throughout and verified by the test suite:
   block (batch 22 policy-integration tests).
 - Dolt raw-price basis verified empirically (AAPL split test).
 - Liquidity score is a declared policy mapping, not a fabricated universal score.
+
+**Batch 25 additions (test-backed):**
+- `cycle.py` and `paper_loop.py` byte-identical; the hierarchical path enters only
+  through the existing `allocator=` injection point.
+- Default paths preserved: `solve_cost_aware(bounds=None)` and
+  `allocate_hierarchical(expected_returns=None)` reproduce prior behaviour;
+  pre-existing optimizer/hierarchical tests remain green.
+- Frozen sleeve caps bind the SOLVED weights via hard upper bounds, not merely
+  the target. A soft cap on a pre-registered risk bound was rejected as
+  gate-loosening.
+- Genuine expected returns are not discarded in the opt-in hierarchical path.
+- Misconfigured hierarchical input fails CLOSED to cash with an explicit rule id;
+  no silent fallback to the plain allocator; no bare-except swallowing.
+- No validated allocation is replaced or clipped post-hoc outside its own
+  validation.
+- `allocation.weights` ↔ instrument alignment verified explicitly by symbol
+  identity, never length-only.
+- Every `StrategyProposal.target_weights` size validated `== n`.
+- `--cost-bps` moves optimizer assumption and execution charge together.
+- HMAC ledger-signing behaviour pinned, including its unsigned-extra-fields
+  limitation; TSMOM causality pinned under future-data perturbation.
 
 ---
 
@@ -306,16 +440,70 @@ historical `None` values.
 | `intents_submitted_total` | 0 (authority cold start) |
 | Tracker status | Both `probation`, `n=0` |
 
-**Interpretation:** R2_DATA_UNKNOWN cleared on every day. The liquidity gate
-that blocked trading for the entire project is now open honestly — no
-fabrication, no feed-scope promotion, no research_mode override. Zero intents
-submitted because trackers remain in probation (`n=0`, need 30 matured
-observations). That is the authority cold start, which requires the signed
-sleeve activation decision — a governance step, not an engineering one.
+**Interpretation:** `R2_DATA_UNKNOWN` cleared on every day. The measured-input
+gate that had blocked the entire project is now open honestly — no fabrication,
+no feed-scope promotion, no `research_mode` override. **Strict liquidity adequacy
+remains BLOCKED**: it requires a CONSOLIDATED feed AND a separately supplied
+MEASURED quoted spread (§7.3), neither of which exists. Zero intents submitted
+because trackers remain in probation (`n=0`, need 30 matured observations). That
+is the authority cold start, which requires the signed sleeve activation decision
+— a governance step, not an engineering one.
 
 The 8 stale/blocked days are warmup edge cases where the covariance window or
 data-age boundary triggers; not systemic. Worth investigating in `daily.csv`
 but not blocking.
+
+### 6.1 Batch 25 golden OFF-path verification — LOCALLY VERIFIED ONLY
+
+`tests/test_hierarchical_off_golden.py::test_off_path_soak_matches_v1_every_operational_field`
+re-runs the 40-day soak with the hierarchical path OFF and compares every
+operational field to `evidence/paper_soak_v1.json` (`workdir` excluded as an
+ephemeral temp path). It is guarded by:
+
+    DB = os.environ.get("QUANT_SOAK_DB", "/content/stocks")
+    @pytest.mark.skipif(not os.path.isdir(DB), ...)
+
+- **Owner Colab run, 2026-12-03:** clone present, test EXECUTED, **1230 passed /
+  0 failed in 184.05s**, golden match satisfied on every operational field
+  (`data_unknown_days=0`, `accounting_conservation_violations=0`,
+  `execution_divergence_days=0`, `blocked_days_without_rule=0`,
+  `feed_scope_promoted=False`, `grants_authority=False`).
+- **GitHub Actions:** `/content/stocks` absent → the test **SKIPS**. There is **no
+  committed fixture panel**; the test shells out to `scripts/run_paper_soak.py`
+  against a real Dolt clone, and no injected fixture reproduces `paper_soak_v1.json`.
+  Expected CI result with the same test set: **1229 passed, 1 skipped, 0 failed**.
+- Therefore the golden OFF-path match is **NOT CI-proven**. pytest reports a skip
+  as a skip (not a pass), so the test does not silently pass; the residual risk is
+  that an aggregate green badge invites the assumption that the golden ran. This
+  section is the explicit mitigation.
+- **UNKNOWN:** the `.github/workflows` configuration was not re-inspected when this
+  section was written; whether a given workflow invokes `pytest` at all is not
+  asserted. The SKIP conclusion follows from the test's own guard and the absence
+  of the path in CI, independent of workflow details.
+- **Invocation requirement:** the soak loads warmup history from `--start` (driver
+  default 2024-01-01); `--days 40` selects the LAST 40 sessions. Setting `--start`
+  to the evaluation-window start truncates warmup and the driver correctly raises
+  `panel too short: 40 < 65`. The golden test and the verification protocol
+  therefore OMIT `--start`.
+- **Vintage assumption:** the comparison assumes the same Dolt clone vintage as
+  v1. If the clone advances, `data_stale_days` / `policy_blocked_days` may
+  legitimately differ and the vintage must be recorded rather than the assertion
+  relaxed.
+- **Possible future improvement (owner decision, NOT implemented):** commit a small
+  fixture panel plus an always-run CI test proving OFF-path equivalence between the
+  legacy allocator call and the new driver binding on INJECTED data. That would be
+  CI-enforceable, but must never be described as reproducing v1's real-data field
+  values.
+
+**Batch 25 first-attempt failures (all in delivered tests/doc invocation, not in
+the wiring, driver, or any frozen file):** 1227 passed / 3 failed in 97.56s —
+(1) golden `--start` truncation (above); (2) invalid `CostComponent` labels
+(`'UNCALIBRATED'`/`'DECLARED'`; `LABELS=('MEASURED','PROXY','UNKNOWN')`), corrected
+by exercising the session cost-bridge refusal via missing estimates while the
+component-level proxy gate remains covered by `test_batch18_cost_model.py` and
+`test_batch19_cost_bridge.py`; (3) `int()` applied to a pandas Series in
+`test_signal_matches_definition`, removed. No gate was removed, no proxy
+relabelled, and no invariant weakened to obtain a pass.
 
 ---
 
@@ -325,28 +513,48 @@ but not blocking.
    with R2 cleared, no allocation occurs until models earn observations through
    validated completed-horizon outcomes with confirmed fills. Requires signed
    sleeve activation (`docs/SLEEVE_ACTIVATION_DECISION.md`, currently DRAFT).
+   The frozen authority gate in `cycle.py` precedes the `allocator=` injection
+   point, so the opt-in hierarchical allocator is reachable in code but never
+   invoked pre-signature. **Dormancy is the honest outcome, not a gap.**
 2. **Dolt upstream provenance undocumented.** Metadata is NASDAQ-sourced but
    the OHLCV supplier is unnamed. `feed_scope` stays UNKNOWN. Agreement with
    FMP on volume scale is evidence, not a vendor attestation. Never relabel to
    make a gate pass.
 3. **No quoted spreads.** Daily OHLCV cannot produce a bid-ask. Corwin-Schultz
-   remains a PROXY. Strict liquidity adequacy stays blocked.
+   remains a PROXY. Strict liquidity adequacy stays blocked, and cost-bridge
+   risk-adding vectors refuse on proxy-only costs.
 4. **Cost model is an INTERFACE, not calibrated.** No fitted impact coefficients.
    Calibration against paper fills is a separate versioned step.
 5. **PRICE returns only in soak.** Dividend/split adjustment NOT applied.
-   Total-return construction is a separate point-in-time task using the Dolt
-   `dividend` and `split` tables.
+   Total-return construction is BUILT (`data/total_return.py`, Batch 24) but
+   UNWIRED, and its split parser is UNPINNED pending local schema attestation.
+   It must stay out of every decision path until pinned.
 6. **Tail risk poorly identified.** ~16 independent volatility regimes in ten
    years. ES estimates are flagged unreliable below the declared floor.
 7. **Statistical power.** Detecting annualized Sharpe 0.5 at 80% power requires
    roughly 25–31 years of daily observations. A three-month window (~63 sessions)
    has negligible power for edge and must never be read as a profitability test.
-8. **Components built and tested, not auto-wired.** Hierarchical allocation,
-   exits, rotation, cost bridge, and risk attribution are additive and opt-in.
+8. **Components built and tested, not auto-wired.** As of Batch 25, hierarchical
+   allocation, reserve sizing and the cost bridge became reachable through the
+   opt-in session path (default OFF). Exits, rotation and risk attribution remain
+   unwired. All remain additive and opt-in; reachability is not authority.
 9. **Phase 2 promotion/probe infrastructure DISABLED** pending the frozen v4 3/6
    null-suite and owner activation.
 10. **Colab disk is ephemeral.** The Dolt clone vanishes on session end. A
     multi-month soak requires a durable host with persistent storage.
+11. **Golden OFF-path proof is owner-local only.** CI skips it (§6.1). No fixture
+    panel exists. Do not read the §6 operational criteria as CI-enforced for the
+    golden field.
+12. **Core policy weights are an undeclared owner input.** The hierarchical path
+    requires `--core-weights` aligned to
+    `sorted(prices.keys()) = ['EEM','EFA','GLD','IEF','IWM','QQQ','SPY','TLT','USO','UUP']`.
+    Absent it the session fails closed (`hierarchical:core_weights_missing`). No
+    weights are invented; this is a policy decision, not a code task.
+13. **Cross-sectional survivor evaluation remains BLOCKED.** It requires a
+    per-symbol characteristics panel (CRSP/Compustat merge, or computed
+    characteristics from the 22,029-symbol PIT total-return universe on a durable
+    host). `scripts/run_survivor_pit.py` output is explicitly UNUSABLE for
+    cross-sectional inference; no numbers from it are reported as results.
 
 ---
 
@@ -357,8 +565,11 @@ but not blocking.
    permits unknown risk inputs.
 2. Investigate the 8 stale/blocked days in `evidence/paper_soak_v1.json`'s
    `daily.csv` to confirm they are warmup edge cases.
-3. Build total-return series using Dolt `dividend`/`split` tables for honest
-   factor research (price-only momentum biases high-distribution assets).
+3. Attest the LOCAL split schema (`DESCRIBE split`, `SHOW CREATE TABLE split`,
+   AAPL rows, `DESCRIBE dividend` against `/content/stocks`), then pin
+   `parse_split_rows` to the single verified layout with unrecognized rows
+   RAISING. Only then may total returns enter factor research or any decision
+   path. Price-only momentum biases high-distribution assets.
 4. Document Dolt upstream provenance if discoverable; otherwise record the
    limitation explicitly.
 5. Set up a durable host for multi-month soak (Colab is ephemeral).
@@ -366,6 +577,14 @@ but not blocking.
    freeze each version.
 7. Keep `RESULTS.md` and `DEFECT_REGISTER.md` as historical records; update only
    with verified findings at a verified HEAD.
+8. Commit a durable `evidence/paper_soak_v2.json` from a standalone soak run; the
+   golden test writes to a temp dir, so the audit trail otherwise vanishes with
+   the Colab session.
+9. Declare Core policy weights (owner policy decision) before expecting the
+   hierarchical path to produce a Core/Reserve book post-signature.
+10. Decide whether to add a committed fixture panel and an always-run CI test for
+    OFF-path equivalence on injected data (§6.1). Until then, treat the golden
+    match as an owner-run gate, not a CI guarantee.
 
 ---
 

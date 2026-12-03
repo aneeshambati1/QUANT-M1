@@ -10,18 +10,18 @@ and defect records. This document records engineering implementation only.
 **Authoritative test count:** the GitHub Actions `tests` workflow at the current
 HEAD. Historical counts in earlier memos are superseded. Local clean-clone
 full-suite runs progressed 709 → 965 → 1036 → 1067 → 1079 → 1102 → 1137 → 1155 →
-1169 → 1192 → **1230** passed / 0 failed. Verify CI in the Actions tab; the
+1169 → 1192 → 1230 → **1246** passed / 0 failed. Verify CI in the Actions tab; the
 commits/runs API exhibited caching lag during implementation, so local clean-clone
 runs were used as interim evidence. Raw-file fetches also served stale content on
 several occasions — always confirm against a fresh clone, not a cached view.
 
-**Golden-test CI nuance (Batch 25).** `1230 passed / 0 failed` is the owner Colab
-clean-clone run of 2026-12-03 (184.05s), in which `/content/stocks` was present and
+**Golden-test CI nuance (Batches 25–26).** `1246 passed / 0 failed` is the owner Colab
+clean-clone run of 2026-12-03 (193.04s), in which `/content/stocks` was present and
 `tests/test_hierarchical_off_golden.py::test_off_path_soak_matches_v1_every_operational_field`
 therefore EXECUTED and matched `evidence/paper_soak_v1.json` on every operational
 field. Under GitHub Actions that path is absent and the test **SKIPS**; there is no
 committed fixture panel. The expected CI result with the same test set is
-**1229 passed, 1 skipped, 0 failed**. The golden OFF-path match is consequently
+**1245 passed, 1 skipped, 0 failed**. The golden OFF-path match is consequently
 **LOCALLY VERIFIED ONLY — not CI-proven**. See §6.1.
 
 ---
@@ -75,8 +75,9 @@ Constitutional invariants preserved throughout and verified by the test suite:
 | 21 | Dolt US-equity adapter + panel audit (measurement grade) | Landed |
 | 22 | Measured liquidity/age → MarketState derivation | Landed |
 | 23 | Paper soak runner on measured Dolt data | Landed |
-| 24 | Causal total-return construction from RAW closes + corporate actions; PIT investable universe | Landed (built, NOT wired; split schema pending local attestation) |
+| 24 | Causal total-return construction from RAW closes + corporate actions; PIT investable universe | Landed (built, NOT wired; schema attested and parsers pinned in Batch 26) |
 | 25 | Structural integrity audit; orphan hygiene (HMAC ledger signing, TSMOM); opt-in hierarchical session wiring via the existing `allocator=` injection point; driver fixes F1/F3/F5/F6/F7; additive solver bounds binding frozen caps on solved weights | Landed (1230/0 owner-local; golden match not CI-proven) |
+| 26 | Local split/dividend schema attestation; `parse_split_rows` / `parse_dividend_rows` pinned to the single verified layout with unrecognized rows RAISING; three-layout guesser removed; 18 new rejection/canary tests | Landed (1246/0 owner-local; total returns still UNWIRED) |
 
 ---
 
@@ -237,19 +238,16 @@ NOT WIRED into any decision path.
   returned zero; it must use the exchange calendar.
 - Tests: `tests/test_batch24_total_return_pit.py`.
 
-**Batch 24 caveats (binding):**
-- The `split` table schema is **UNVERIFIED against the local clone**.
-  `parse_split_rows` still guesses three layouts.
-- A DoltHub REMOTE `master` sighting returned
-  `split(act_symbol, ex_date, to_factor, for_factor)` with AAPL 2014-06-09 7:1 and
-  2020-08-31 4:1. This is **CORROBORATING EVIDENCE ONLY**, not local attestation,
-  and the parser is NOT pinned to it.
-- `total_return.py` and `pit_universe.py` are reachable only from
-  `scripts/run_survivor_pit.py` (a harness whose output is explicitly UNUSABLE)
-  and from tests. Neither is reachable from any live decision path.
-- `total_return.py` MUST stay out of every decision path until `parse_split_rows`
-  is pinned to the single verified LOCAL layout with unrecognized rows RAISING.
-  A silently skipped 4:1 split becomes a −75% "return".
+**Batch 24 caveats (binding, as amended by Batch 26):**
+- The `split` and `dividend` schemas were **ATTESTED against the local clone** on
+  2026-12-03 and both parsers are now PINNED (Batch 26). The three-layout guesser
+  is removed. See §3 "Batch 26".
+- `total_return.py` and `pit_universe.py` remain reachable only from
+  `scripts/run_survivor_pit.py` (a harness whose output is explicitly UNUSABLE for
+  cross-sectional inference) and from tests. Neither is reachable from any live
+  decision path.
+- Pinning removes the misparse poison risk; it does **NOT** authorize integration.
+  Wiring total returns into any decision path is a separate, pre-registered step.
 - The soak remains PRICE-returns-only (§7.5 remains true).
 
 ### Batch 25 — Structural integrity audit, orphan hygiene, opt-in wiring
@@ -323,6 +321,61 @@ path is exercised only when estimates are injected.
 
 ---
 
+### Batch 26 — Corporate-action schema attestation and parser pinning
+
+Local attestation run by the owner against `/content/stocks` on 2026-12-03:
+
+    DESCRIBE split;
+      act_symbol  varchar(64)   NO  PRI
+      ex_date     date          NO  PRI
+      to_factor   decimal(10,5) YES
+      for_factor  decimal(10,5) YES
+    SHOW CREATE TABLE split;   PRIMARY KEY (act_symbol, ex_date)
+    SELECT * FROM split WHERE act_symbol='AAPL' ORDER BY 1 LIMIT 10;
+      AAPL 2014-06-09 to=7.00000 for=1.00000
+      AAPL 2020-08-31 to=4.00000 for=1.00000
+    DESCRIBE dividend;
+      act_symbol  varchar(64)   NO  PRI
+      ex_date     date          NO  PRI
+      amount      decimal(10,5) YES
+
+The local result matches the earlier DoltHub REMOTE sighting exactly. The remote
+sighting was corroborating only; the LOCAL attestation is what authorized pinning.
+
+- `quant_m1/data/total_return.py` — `parse_split_rows` and `parse_dividend_rows`
+  rewritten to accept EXACTLY the attested column sets (`SPLIT_COLUMNS`,
+  `DIVIDEND_COLUMNS`). `ratio = to_factor / for_factor`. Both RAISE on: missing or
+  unexpected columns, non-mapping rows, NULL values, empty symbol, malformed or
+  out-of-range dates, non-numeric or non-finite numbers, negative dividend
+  amounts, non-positive split factors, and duplicate `(act_symbol, ex_date)`
+  primary keys. **No row is ever silently skipped and no alternative layout is
+  ever guessed.** The previous three-layout guesser (`split_from`/`split_to`,
+  `numerator`/`denominator`, bare `ratio`) is REMOVED.
+- `build_total_returns`, `_roll_forward`, `cumulate_total_return`, `DividendEvent`
+  and `SplitEvent` are **byte-identical** to Batch 24. Only the two parsers changed.
+- `tests/test_batch24_total_return_pit.py` — the two legacy-layout acceptance tests
+  were converted into rejection tests; 18 cases added covering decimal strings,
+  reverse splits, both attested AAPL rows, NULL/zero/negative factors, extra
+  columns, duplicate keys, row-count preservation, and an end-to-end canary proving
+  the attested 4:1 row removes the −75% artefact. 23 → 39 tests in file; suite
+  1230 → 1246.
+
+**Residual silent-drop (disclosed, NOT fixed):** `_roll_forward` still drops an
+event dated after the last available bar. That is correct for a trailing window
+(a future split cannot apply to past returns) but it is a silent drop of the same
+species eliminated in the parsers. It was left byte-identical because changing it
+alters `build_total_returns` behaviour and requires its own pre-registered
+decision. Recorded here so it is not mistaken for an oversight.
+
+**Still stale elsewhere:** `scripts/run_survivor_pit.py` docstring and limitations
+still say the split schema is UNVERIFIED and that `parse_split_rows` guesses three
+layouts. That wording is now inaccurate. Its canary guard remains intact and is now
+genuinely satisfiable. The harness output remains UNUSABLE for cross-sectional
+inference regardless, because the survivor CSV is a time-series LS return, not
+per-symbol exposures. Correcting that wording is a separate record edit.
+
+---
+
 ## 4. Verified Invariants (test-backed)
 
 - No future data changes earlier decisions.
@@ -367,6 +420,16 @@ path is exercised only when estimates are injected.
 - `--cost-bps` moves optimizer assumption and execution charge together.
 - HMAC ledger-signing behaviour pinned, including its unsigned-extra-fields
   limitation; TSMOM causality pinned under future-data perturbation.
+
+**Batch 26 additions (test-backed):**
+- Corporate-action parsers accept only the locally attested column sets; any
+  missing or unexpected column RAISES.
+- NULL amounts/factors RAISE and are never coerced to zero.
+- Non-positive split factors, negative dividends, malformed dates and duplicate
+  primary keys RAISE.
+- Row count is preserved: no silent skips.
+- The attested AAPL 4:1 row removes the −75% split artefact end-to-end.
+- Legacy guessed layouts now RAISE instead of being accepted.
 
 ---
 
@@ -463,15 +526,15 @@ ephemeral temp path). It is guarded by:
     DB = os.environ.get("QUANT_SOAK_DB", "/content/stocks")
     @pytest.mark.skipif(not os.path.isdir(DB), ...)
 
-- **Owner Colab run, 2026-12-03:** clone present, test EXECUTED, **1230 passed /
-  0 failed in 184.05s**, golden match satisfied on every operational field
+- **Owner Colab run, 2026-12-03 (post-Batch 26):** clone present, test EXECUTED,
+  **1246 passed / 0 failed in 193.04s**, golden match satisfied on every operational field
   (`data_unknown_days=0`, `accounting_conservation_violations=0`,
   `execution_divergence_days=0`, `blocked_days_without_rule=0`,
   `feed_scope_promoted=False`, `grants_authority=False`).
 - **GitHub Actions:** `/content/stocks` absent → the test **SKIPS**. There is **no
   committed fixture panel**; the test shells out to `scripts/run_paper_soak.py`
   against a real Dolt clone, and no injected fixture reproduces `paper_soak_v1.json`.
-  Expected CI result with the same test set: **1229 passed, 1 skipped, 0 failed**.
+  Expected CI result with the same test set: **1245 passed, 1 skipped, 0 failed**.
 - Therefore the golden OFF-path match is **NOT CI-proven**. pytest reports a skip
   as a skip (not a pass), so the test does not silently pass; the residual risk is
   that an aggregate green badge invites the assumption that the golden ran. This
@@ -526,9 +589,11 @@ relabelled, and no invariant weakened to obtain a pass.
 4. **Cost model is an INTERFACE, not calibrated.** No fitted impact coefficients.
    Calibration against paper fills is a separate versioned step.
 5. **PRICE returns only in soak.** Dividend/split adjustment NOT applied.
-   Total-return construction is BUILT (`data/total_return.py`, Batch 24) but
-   UNWIRED, and its split parser is UNPINNED pending local schema attestation.
-   It must stay out of every decision path until pinned.
+   Total-return construction is BUILT (`data/total_return.py`, Batch 24) and its
+   corporate-action parsers are now PINNED to the locally attested schema
+   (Batch 26). It remains UNWIRED. Pinning removes the misparse poison risk; it
+   does not authorize integration. Wiring total returns into any decision path
+   is a separate, pre-registered step.
 6. **Tail risk poorly identified.** ~16 independent volatility regimes in ten
    years. ES estimates are flagged unreliable below the declared floor.
 7. **Statistical power.** Detecting annualized Sharpe 0.5 at 80% power requires
@@ -565,11 +630,12 @@ relabelled, and no invariant weakened to obtain a pass.
    permits unknown risk inputs.
 2. Investigate the 8 stale/blocked days in `evidence/paper_soak_v1.json`'s
    `daily.csv` to confirm they are warmup edge cases.
-3. Attest the LOCAL split schema (`DESCRIBE split`, `SHOW CREATE TABLE split`,
-   AAPL rows, `DESCRIBE dividend` against `/content/stocks`), then pin
-   `parse_split_rows` to the single verified layout with unrecognized rows
-   RAISING. Only then may total returns enter factor research or any decision
-   path. Price-only momentum biases high-distribution assets.
+3. DONE (Batch 26): local split/dividend schemas attested and both parsers pinned
+   with unrecognized rows RAISING. NEXT: decide and pre-register whether total
+   returns enter factor research, and separately whether they enter any decision
+   path. Price-only momentum biases high-distribution assets (TLT, IEF, EEM).
+   Also resolve the disclosed `_roll_forward` trailing-window silent drop and
+   refresh the stale "schema UNVERIFIED" wording in `scripts/run_survivor_pit.py`.
 4. Document Dolt upstream provenance if discoverable; otherwise record the
    limitation explicitly.
 5. Set up a durable host for multi-month soak (Colab is ephemeral).

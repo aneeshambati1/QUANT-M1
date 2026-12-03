@@ -11,7 +11,8 @@ MEMBERSHIP RULE (fail-closed, conservative)
   A symbol is in the investable universe on date T if ALL hold:
     1. It has at least one bar with date <= T (it existed and traded)
     2. It has a bar on date T, OR its most recent bar is within
-       `staleness_limit_sessions` trading days of T (it's still alive)
+       `staleness_limit_sessions` TRADING sessions of T (it's still alive).
+       Sessions are counted with the XNYS calendar, not calendar days.
     3. Its `last_seen` (from symbol table) is >= T, OR `last_seen` is NULL
        (still active). If last_seen < T, the symbol is DEAD — excluded.
     4. If `is_etf` filter is requested, only ETFs pass.
@@ -36,6 +37,19 @@ from __future__ import annotations
 import math
 from dataclasses import dataclass
 from typing import Iterable, Mapping, Optional, Sequence
+
+import pandas as pd
+
+_CAL = None
+
+
+def _cal():
+    """Lazy XNYS calendar. Reuses the verified dependency from risk_inputs."""
+    global _CAL
+    if _CAL is None:
+        import exchange_calendars as xcals
+        _CAL = xcals.get_calendar("XNYS")
+    return _CAL
 
 
 @dataclass(frozen=True)
@@ -93,9 +107,10 @@ def investable_on(
     """Symbols investable on `date`. FAIL-CLOSED, conservative.
 
     date: YYYY-MM-DD. Must be a trading day for meaningful results.
-    staleness_limit_sessions: max trading days since last bar before a symbol
-      is considered dead. Default 5 (one week). A symbol with no bar within
-      this window is excluded even if last_seen is future.
+    staleness_limit_sessions: max TRADING sessions since last bar before a
+      symbol is considered dead. Default 5 (one week). Counted with the XNYS
+      calendar. A symbol with no bar within this window is excluded even if
+      last_seen is future.
     require_etf: if True, only symbols with is_etf=1 pass.
 
     Returns sorted list of act_symbol values.
@@ -126,10 +141,7 @@ def investable_on(
         # Rule 2: operational liveness — most recent bar must be close to date
         last_bar = dates[-1]
         if last_bar < date:
-            # Count trading days between last_bar and date
-            # Conservative: if last_bar is more than staleness_limit before
-            # date, symbol is dead
-            gap = _date_gap_sessions(last_bar, date, dates)
+            gap = _date_gap_sessions(last_bar, date)
             if gap > staleness_limit_sessions:
                 continue
 
@@ -138,18 +150,24 @@ def investable_on(
     return sorted(eligible)
 
 
-def _date_gap_sessions(last_bar: str, target: str, all_dates: Sequence[str]) -> int:
-    """Count how many bar-dates fall between last_bar (exclusive) and target
-    (inclusive). If target is not in all_dates, count dates > last_bar and
-    <= target. Returns the number of MISSING sessions (staleness)."""
-    # Sessions between last_bar and target that SHOULD have had bars but didn't
-    # Approximation: count all_dates entries in (last_bar, target]
-    # If target itself is not in all_dates, the symbol missed that day
-    missed = sum(1 for d in all_dates if last_bar < d <= target)
-    # If target is not in all_dates, add 1 (the target day itself is missed)
-    if target not in all_dates:
-        missed += 1
-    return missed
+def _date_gap_sessions(last_bar: str, target: str) -> int:
+    """Count TRADING sessions strictly after last_bar through target.
+
+    Uses the XNYS calendar so the answer is sessions, not calendar days.
+    Falls back to a calendar-day estimate if the calendar lookup fails, so
+    membership never crashes on a bad date — it errs conservative (larger gap
+    -> more likely excluded).
+    """
+    try:
+        cal = _cal()
+        start = pd.Timestamp(last_bar) + pd.Timedelta(days=1)
+        end = pd.Timestamp(target)
+        if end < start:
+            return 0
+        return int(len(cal.sessions_in_range(start, end)))
+    except Exception:
+        days = (pd.Timestamp(target) - pd.Timestamp(last_bar)).days
+        return max(0, days)
 
 
 def universe_snapshot(

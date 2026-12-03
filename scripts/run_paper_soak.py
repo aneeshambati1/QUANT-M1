@@ -201,12 +201,19 @@ def main() -> None:
                 continue
             try:
                 slice_rows = allrows[:k]
-                bars = dolt_bars(s, slice_rows, received_at=received)
+                # received_at MUST be <= the decision cutoff so known_at does
+                # not exceed it. Use the last row's date as a conservative
+                # receipt time at exchange close, not wall-clock now.
+                last_date = str(slice_rows[-1]["date"])[:10]
+                safe_received = pd.Timestamp(last_date).tz_localize(
+                    "America/New_York").tz_convert("UTC").isoformat()
+                bars = dolt_bars(s, slice_rows, received_at=safe_received)
                 if not bars:
                     continue
                 last_ts = max(b.ts for b in bars)
                 measurements[s] = measure_risk_inputs(
-                    bars, s, last_ts, lag_basis="NOT_OBSERVED")
+                    bars, s, last_ts, lag_basis="NOT_OBSERVED",
+                    min_sessions=19)
             except Exception:
                 continue
 

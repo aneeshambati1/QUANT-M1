@@ -13,6 +13,13 @@ EFFICIENCY
   in-memory rows strictly at the information cutoff, so causality is preserved
   without spawning a subprocess per symbol per day.
 
+TIMESTAMP ALIGNMENT
+  The measurement cutoff is derived from the LAST AVAILABLE BAR's session close,
+  not the panel date. Dolt may lag the panel by one or more sessions; using the
+  panel date as cutoff would produce "no_bars_available_at_cutoff" when the
+  latest bar predates the info date. MarketState.as_of matches the latest
+  measurable bar so all inputs are consistent.
+
 WHAT THIS DOES NOT DO
   - Does NOT grant authority. Trackers still start in probation; earning
     authority requires matured paired outcomes with confirmed fills.
@@ -179,8 +186,12 @@ def main() -> None:
         avg_corr = float(corr[~np.eye(n_assets, dtype=bool)].mean()) if n_assets > 1 else 0.0
         vol_ann = float(rets.mean(axis=1).std(ddof=1) * math.sqrt(TRADING_DAYS))
 
-        # MEASURED risk inputs, sliced STRICTLY at the information cutoff.
-        cut = info_date.isoformat()
+        # MEASURED risk inputs. Cutoff is the LAST AVAILABLE BAR's session
+        # close, not the panel date. Dolt may lag the panel by one or more
+        # sessions; using the panel date as cutoff produces
+        # "no_bars_available_at_cutoff" when the latest bar predates the info
+        # date. MarketState.as_of matches the latest measurable bar so all
+        # inputs are consistent.
         cutoff_day = str(info_date.date())
         measurements = {}
         for s in syms:
@@ -189,11 +200,25 @@ def main() -> None:
             if k < 20:
                 continue
             try:
-                bars = dolt_bars(s, allrows[:k], received_at=received)
+                slice_rows = allrows[:k]
+                bars = dolt_bars(s, slice_rows, received_at=received)
+                if not bars:
+                    continue
+                last_ts = max(b.ts for b in bars)
                 measurements[s] = measure_risk_inputs(
-                    bars, s, cut, lag_basis="NOT_OBSERVED")
+                    bars, s, last_ts, lag_basis="NOT_OBSERVED")
             except Exception:
                 continue
+
+        # Derive the honest measurement cutoff from actual data, not the panel.
+        meas_cut = max(
+            (m.provenance["latest_session_close_ts"]
+             for m in measurements.values() if m.measurement_valid),
+            default=None,
+        )
+        if meas_cut is None:
+            skipped += 1
+            continue
 
         liq = derive_liquidity_state(
             measurements,
@@ -207,7 +232,7 @@ def main() -> None:
         dd_bps = 0 if peak <= 0 else (peak - nav_prev) * 10_000 // peak
 
         ms = MarketState(
-            as_of=cut, avg_corr=avg_corr, vol_ann=vol_ann,
+            as_of=meas_cut, avg_corr=avg_corr, vol_ann=vol_ann,
             liquidity_score=liq.liquidity_score,
             data_age_secs=liq.data_age_secs,
             tau_data_secs=liq.tau_data_secs,
@@ -250,6 +275,7 @@ def main() -> None:
 
         rows.append({
             "date": exec_date, "information_date": info_date,
+            "measurement_cutoff": meas_cut,
             "nav_cents": nav_now,
             "liquidity_score": liq.liquidity_score,
             "n_usable": liq.n_usable, "n_symbols": liq.n_symbols,

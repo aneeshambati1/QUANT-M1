@@ -1,4 +1,4 @@
-#!/usr/bin/env python3
+l#!/usr/bin/env python3
 """Survivor-factor evaluation across a POINT-IN-TIME total-return universe.
 
 WHAT THIS IS
@@ -59,6 +59,7 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from quant_m1.data.adapters.dolt_equities import load_dolt_rows
 from quant_m1.data.total_return import (
     build_total_returns, parse_dividend_rows, parse_split_rows,
+    corporate_action_coverage,
 )
 from quant_m1.data.pit_universe import (
     investable_on, parse_symbol_rows, build_bar_dates,
@@ -244,13 +245,20 @@ def main() -> None:
             f">= {args.min_cross_section}. Raise --max-symbols or lower "
             f"--min-adv-cents.")
 
-    # --- total returns (CAUSAL, day-by-day) -----------------------------
+    # --- total returns (CAUSAL, day-by-day) + coverage audit -----------
     tr_by_sym = {}
+    cov_by_sym = {}
     for s in bar_dates:
         sd = [d for d in dividends if d.symbol == s]
         ss = [x for x in splits if x.symbol == s]
         tr_by_sym[s] = build_total_returns(s, closes[s], dates_by_sym[s],
                                            dividends=sd, splits=ss)
+        cov_by_sym[s] = corporate_action_coverage(
+            s, dates_by_sym[s], dividends=sd, splits=ss)
+    n_incomplete = sum(1 for c in cov_by_sym.values() if not c["complete"])
+    print(f"corporate-action coverage: {len(cov_by_sym)-n_incomplete}/{len(cov_by_sym)} "
+          f"symbols complete; {n_incomplete} have unapplied trailing events",
+          flush=True)
 
     all_dates = sorted({d for ds in dates_by_sym.values() for d in ds})
     sample_dates = all_dates[:: max(1, args.sample_every_n_days)]
@@ -374,6 +382,19 @@ def main() -> None:
         "return_basis": "TOTAL_RETURN_CAUSAL_DAY_BY_DAY",
         "split_verification": split_report,
         "dividend_rows_parsed": len(dividends),
+        "corporate_action_coverage": {
+            "symbols_complete": sum(1 for c in cov_by_sym.values() if c["complete"]),
+            "symbols_with_unapplied_events": n_incomplete,
+            "total_dividends_unapplied": sum(c["n_dividends_unapplied"] for c in cov_by_sym.values()),
+            "total_splits_unapplied": sum(c["n_splits_unapplied"] for c in cov_by_sym.values()),
+            "note": ("Events dated after the last observed bar cannot be applied "
+                     "to a trailing window. They are recorded here explicitly "
+                     "rather than dropped silently. This does not indicate a "
+                     "parser defect; it indicates a window boundary."),
+            "sample_incomplete_symbols": sorted([
+                sym for sym, c in cov_by_sym.items() if not c["complete"]
+            ])[:10],
+        },
         "factors": per_factor,
         "horizons_sessions": horizons,
         "pre_registered_criteria": list(CRITERIA),

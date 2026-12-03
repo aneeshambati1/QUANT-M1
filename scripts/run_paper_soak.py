@@ -1,0 +1,297 @@
+#!/usr/bin/env python3
+"""Paper soak runner on MEASURED Dolt data. Opt-in, paper-only, gates intact.
+
+WHAT THIS DOES
+  Builds MarketState from genuinely MEASURED liquidity and data age (via
+  data.liquidity_state) instead of passing None, so R2_DATA_UNKNOWN can clear
+  honestly. Runs the EXISTING paper session driver with the EXISTING cost-aware
+  allocator and the EXISTING Risk Kernel. No policy edit, no research_mode
+  override, no fabricated inputs.
+
+WHAT THIS DOES NOT DO
+  - Does NOT grant authority. Trackers still start in probation; earning
+    authority requires matured paired outcomes with confirmed fills.
+  - Does NOT enable sleeve observations. That remains a signed governance step.
+  - Does NOT promote feed_scope. Dolt provenance is undocumented -> UNKNOWN.
+  - Does NOT claim profitability. A short soak has negligible statistical power.
+
+PRE-REGISTERED SUCCESS CRITERIA (operational, NOT P&L)
+  1. zero accounting-conservation violations
+  2. zero unresolved execution divergence
+  3. complete decision -> order -> fill -> maturity audit trail
+  4. restart/replay correctness
+  5. every blocked day carries an explicit rule id
+
+REQUIRES a local dolt clone. Colab disk is ephemeral; use a durable host for a
+multi-month soak.
+
+RESEARCH / PAPER ONLY. No live capital routing.
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import math
+import os
+import sys
+import tempfile
+from datetime import datetime, timezone
+
+import numpy as np
+import pandas as pd
+
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+
+from quant_m1.system import build
+from quant_m1.universe import etf_instruments
+from quant_m1.meta.state import MarketState
+from quant_m1.meta.contribution import ContributionTracker
+from quant_m1.meta.maturity import MaturityQueue
+from quant_m1.allocate.cost_aware import cost_aware_allocator
+from quant_m1.orchestrator.paper_loop import run_paper_session
+from quant_m1.portfolio.covariance import ledoit_wolf_constant_correlation
+from quant_m1.data.adapters.dolt_equities import load_dolt_rows, dolt_bars
+from quant_m1.data.risk_inputs import measure_risk_inputs
+from quant_m1.data.liquidity_state import derive_liquidity_state, DAILY_TAU_SECS
+
+TRADING_DAYS = 252
+CRITERIA = (
+    "zero accounting-conservation violations",
+    "zero unresolved execution divergence",
+    "complete decision->order->fill->maturity audit trail",
+    "restart/replay correctness",
+    "every blocked day carries an explicit rule id",
+)
+
+
+def _now() -> str:
+    return datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
+
+
+def build_close_panel(symbols, start, end, *, db_path):
+    """Close panel from RAW Dolt prices. Signals using this are PRICE returns.
+
+    Dividend/split adjustment is deliberately NOT applied here; total-return
+    construction is a separate, point-in-time task. This limitation is recorded
+    in the report.
+    """
+    series = {}
+    for s in symbols:
+        rows = load_dolt_rows(s, start, end, db_path=db_path)
+        idx = pd.DatetimeIndex([pd.Timestamp(str(r["date"])[:10]) for r in rows])
+        idx = idx.tz_localize("UTC")
+        series[s] = pd.Series([float(r["close"]) for r in rows], index=idx)
+    panel = pd.DataFrame(series).sort_index()
+    if panel.empty:
+        raise ValueError("empty panel from dolt")
+    return panel[sorted(panel.columns)]
+
+
+def main() -> None:
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--db-path", default="/content/stocks")
+    ap.add_argument("--symbols", default="SPY,QQQ,IWM,EFA,EEM,TLT,IEF,GLD,USO,UUP")
+    ap.add_argument("--start", default="2024-01-01")
+    ap.add_argument("--end", default="2026-12-02")
+    ap.add_argument("--days", type=int, default=60)
+    ap.add_argument("--cash", type=int, default=10_000_000)
+    ap.add_argument("--cov-window", type=int, default=63)
+    ap.add_argument("--cost-bps", type=int, default=5)
+    ap.add_argument("--min-trade-bps", type=int, default=5)
+    ap.add_argument("--band-frac", type=float, default=0.25)
+    ap.add_argument("--risk-aversion", type=float, default=2.0)
+    ap.add_argument("--order-notional-cents", type=int, default=100_000)
+    ap.add_argument("--max-participation-frac", type=float, default=0.01)
+    ap.add_argument("--tau-data-secs", type=int, default=DAILY_TAU_SECS)
+    ap.add_argument("--workdir", default=None)
+    ap.add_argument("--json-out", default=None)
+    args = ap.parse_args()
+
+    symbols = [s.strip() for s in args.symbols.split(",") if s.strip()]
+    panel = build_close_panel(symbols, args.start, args.end, db_path=args.db_path)
+    n_assets = len(panel.columns)
+    syms = list(panel.columns)
+    min_history = max(args.cov_window + 1, 22)
+    if len(panel) < min_history + 1:
+        raise ValueError(f"panel too short: {len(panel)} < {min_history+1}")
+    start_idx = max(len(panel) - args.days, min_history)
+
+    workdir = args.workdir or tempfile.mkdtemp(prefix="quant_soak_")
+    os.makedirs(workdir, exist_ok=True)
+
+    first = panel.iloc[start_idx]
+    if first.isna().any() or (first <= 0).any():
+        raise ValueError("invalid first-day prices")
+    first_prices = {s: int(round(first[s] * 100)) for s in syms}
+
+    sx = build(workdir, cash=args.cash, positions={}, marks=first_prices,
+               instruments=etf_instruments(syms))
+    cfg, ledger = sx["cfg"], sx["ledger"]
+    if ledger.state.nav() != args.cash:
+        raise ValueError("starting NAV mismatch")
+
+    trackers = {
+        m: ContributionTracker(half_life_obs=60.0, kappa=1.0,
+                               probation_obs=30, horizon_days=1)
+        for m in ("momentum_21", "reversal_5")
+    }
+    store = os.path.join(workdir, "outcomes.json")
+    queue = MaturityQueue.load(store)
+
+    received = _now()
+    rows, skipped = [], 0
+    conservation_violations = 0
+    divergence_days = 0
+    blocked_without_rule = 0
+    prev_prices = {s: int(round(panel.iloc[start_idx - 1][s] * 100)) for s in syms}
+
+    for i in range(start_idx, len(panel)):
+        exec_date = panel.index[i]
+        info_date = panel.index[i - 1]
+        row = panel.iloc[i]
+        if row.isna().any() or (row <= 0).any():
+            skipped += 1
+            continue
+        prices = {s: int(round(row[s] * 100)) for s in syms}
+
+        rets = panel.iloc[i - args.cov_window:i].pct_change(fill_method=None).dropna().values
+        if len(rets) < 2:
+            skipped += 1
+            continue
+        cov, shrink = ledoit_wolf_constant_correlation(rets)
+        corr = np.corrcoef(rets, rowvar=False)
+        avg_corr = float(corr[~np.eye(n_assets, dtype=bool)].mean()) if n_assets > 1 else 0.0
+        vol_ann = float(rets.mean(axis=1).std(ddof=1) * math.sqrt(TRADING_DAYS))
+
+        # MEASURED risk inputs at the information cutoff (strictly causal).
+        cut = info_date.isoformat()
+        measurements = {}
+        for s in syms:
+            try:
+                hist = load_dolt_rows(s, args.start, str(info_date.date()),
+                                      db_path=args.db_path)
+                bars = dolt_bars(s, hist, received_at=received)
+                measurements[s] = measure_risk_inputs(
+                    bars, s, cut, lag_basis="NOT_OBSERVED")
+            except Exception:
+                continue
+
+        liq = derive_liquidity_state(
+            measurements,
+            order_notional_cents=args.order_notional_cents,
+            max_participation_frac=args.max_participation_frac,
+            tau_data_secs=args.tau_data_secs,
+        )
+
+        nav_prev = ledger.state.nav()
+        peak = max(ledger.state.peak_nav, nav_prev)
+        dd_bps = 0 if peak <= 0 else (peak - nav_prev) * 10_000 // peak
+
+        ms = MarketState(
+            as_of=cut, avg_corr=avg_corr, vol_ann=vol_ann,
+            liquidity_score=liq.liquidity_score,
+            data_age_secs=liq.data_age_secs,
+            tau_data_secs=liq.tau_data_secs,
+            model_disagreement=None, n_assets=n_assets,
+            drawdown_bps=dd_bps,
+            drawdown_trigger_bps=cfg.mandate.drawdown_trigger_bps,
+        )
+
+        mom = panel[syms].iloc[i - 21:i].pct_change(fill_method=None).sum()
+        rev = -panel[syms].iloc[i - 5:i].pct_change(fill_method=None).sum()
+        forecast = {
+            "model_signals": {"momentum_21": mom.to_dict(), "reversal_5": rev.to_dict()},
+            "cov": cov, "risk_aversion": args.risk_aversion, "horizon_days": 1,
+            "current_weights": np.zeros(n_assets),
+            "band_frac": args.band_frac,
+        }
+
+        sr = run_paper_session(
+            sx, ms, trackers, forecast,
+            new_trade_date=ledger.state.trade_date + 1,
+            new_mark_wall=int(exec_date.timestamp()) + 1,
+            new_marks=prices,
+            allocator=cost_aware_allocator,
+            min_trade_bps=args.min_trade_bps, cost_bps=args.cost_bps,
+            outcome_queue=queue, outcome_store_path=store,
+            execution_as_of=exec_date.isoformat(),
+            execution_price_source="next_session_close_proxy",
+        )
+        rep = sr.step
+
+        nav_now = ledger.state.nav()
+        recomputed = (ledger.state.cash_settled + ledger.state.receivable_total()
+                      + sum(q * prices[s] for s, q in ledger.state.positions.items() if q))
+        if nav_now != recomputed:
+            conservation_violations += 1
+        if getattr(rep, "execution_divergent", False):
+            divergence_days += 1
+        if rep.blocked and not rep.note:
+            blocked_without_rule += 1
+
+        rows.append({
+            "date": exec_date, "information_date": info_date,
+            "nav_cents": nav_now,
+            "liquidity_score": liq.liquidity_score,
+            "n_usable": liq.n_usable, "n_symbols": liq.n_symbols,
+            "data_age_secs": liq.data_age_secs,
+            "tau_data_secs": liq.tau_data_secs,
+            "data_unknown": ms.data_unknown, "data_stale": ms.data_stale,
+            "avg_corr": avg_corr, "vol_ann": vol_ann,
+            "permits_new_risk": rep.permits_new_risk,
+            "intents_submitted": rep.intents_submitted,
+            "filled_orders": rep.filled_orders,
+            "blocked": rep.blocked, "note": rep.note,
+        })
+        prev_prices = prices
+
+    daily = pd.DataFrame(rows).set_index("date")
+    if daily.empty:
+        raise ValueError("no valid soak days")
+    daily.to_csv(os.path.join(workdir, "daily.csv"))
+
+    report = {
+        "stage": "paper_soak_measured_inputs",
+        "source": "dolt:post-no-preference",
+        "period": [str(daily.index[0].date()), str(daily.index[-1].date())],
+        "days": len(daily), "skipped_days": skipped,
+        "starting_nav_cents": args.cash,
+        "ending_nav_cents": int(daily["nav_cents"].iloc[-1]),
+        "intents_submitted_total": int(daily["intents_submitted"].sum()),
+        "policy_blocked_days": int((~daily["permits_new_risk"]).sum()),
+        "data_unknown_days": int(daily["data_unknown"].sum()),
+        "data_stale_days": int(daily["data_stale"].sum()),
+        "mean_liquidity_score": float(daily["liquidity_score"].mean()),
+        "pre_registered_criteria": list(CRITERIA),
+        "criteria_results": {
+            "accounting_conservation_violations": conservation_violations,
+            "execution_divergence_days": divergence_days,
+            "blocked_days_without_rule": blocked_without_rule,
+        },
+        "tracker_snapshots": {k: v.snapshot() for k, v in trackers.items()},
+        "outcomes_pending": queue.pending_count(),
+        "outcomes_matured": queue.matured_count(),
+        "limitations": [
+            "PRICE returns only; dividend/split adjustment NOT applied.",
+            "feed_scope UNKNOWN; Dolt price/volume provenance undocumented.",
+            "No quoted spreads; Corwin-Schultz remains a PROXY.",
+            "Execution uses next-session close proxy, not next-open fills.",
+            "Short window has negligible statistical power for edge.",
+            "Sleeve observations remain DISABLED pending signed activation.",
+            "Colab disk is ephemeral; a multi-month soak needs a durable host.",
+        ],
+        "workdir": workdir,
+        "policy_changed": False,
+        "feed_scope_promoted": False,
+        "grants_authority": False,
+    }
+    text = json.dumps(report, indent=2, sort_keys=True, default=str)
+    print(text)
+    if args.json_out:
+        os.makedirs(os.path.dirname(args.json_out) or ".", exist_ok=True)
+        with open(args.json_out, "w", encoding="utf-8") as fh:
+            fh.write(text + "\n")
+
+
+if __name__ == "__main__":
+    main()

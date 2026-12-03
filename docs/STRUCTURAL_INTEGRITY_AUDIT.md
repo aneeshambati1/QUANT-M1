@@ -19,9 +19,11 @@ DEFECT_REGISTER.md and RESULTS.md are FROZEN; findings are recorded here, not in
 ## 1. Verification status (honest UNKNOWNs)
 
 - Verified by direct inspection at a8e89db: import graph, signatures, doc sections, committed evidence JSON.
-- NOT re-executed in the audit environment: full pytest suite (sandbox ~20s execution window) and the 40-day soak
-  (requires the local Dolt clone at /content/stocks, absent there). Authoritative suite count remains the
-  owner's Colab run of 2026-12-03: 1192 passed / 0 failed. New tests increase the count; 0 failures is the invariant.
+- NOT re-executed in the audit environment: full pytest suite and the 40-day soak (requires the local Dolt clone
+  at /content/stocks). Authoritative baseline: owner Colab run 2026-12-03, 1192 passed / 0 failed. After the
+  orphan tests + wiring batch the owner measured 1227 passed / 3 failed; the 3 failures were test-invocation
+  defects (see §8.1), corrected without touching the driver or any frozen file. New tests increase the count;
+  0 failures is the invariant.
 - Committed evidence/paper_soak_v1.json verified: days=40; period 2026-10-07..2026-12-02; data_unknown_days=0;
   mean_liquidity_score=1.0; policy_blocked_days=8; data_stale_days=8; intents_submitted_total=0;
   criteria_results={accounting_conservation_violations:0, blocked_days_without_rule:0, execution_divergence_days:0};
@@ -168,12 +170,28 @@ Every file output in full, labeled with its exact repo path, for manual paste in
 %cd QUANT-M1
 !pip install -q -r quant_m1/requirements.txt
 !python -m pytest tests -q -p no:cacheprovider
-!python scripts/run_paper_soak.py --db-path /content/stocks --start 2026-10-07 --end 2026-12-02 --days 40 --json-out evidence/paper_soak_v2.json
+!python scripts/run_paper_soak.py --db-path /content/stocks --end 2026-12-02 --days 40 --json-out evidence/paper_soak_v2.json
 
 Pass criteria: full suite green (0 failures; count grows with new tests); data_unknown_days=0;
 accounting_conservation_violations=0; execution_divergence_days=0; blocked_days_without_rule=0;
 feed_scope_promoted=False; grants_authority=False; hierarchical-OFF soak matches v1 on every operational field.
 Commit evidence JSONs — Colab disk is ephemeral.
+
+### 8.1 Golden-test invocation correction (2026-12-03)
+
+The soak loads warmup history from --start (driver default 2024-01-01); --days 40 selects the LAST 40 sessions
+(2026-10-07..2026-12-02). Setting --start to the evaluation window start (2026-10-07) truncates warmup and the
+driver correctly raises "panel too short: 40 < 65" (it requires cov_window+1=64 warmup rows). The golden test and
+this protocol therefore OMIT --start and rely on the driver default, exactly as v1 was produced. The driver itself
+is correct and unchanged. The golden comparison assumes the same Dolt clone vintage as v1; if the clone advances,
+data_stale_days / policy_blocked_days may legitimately differ and the vintage must be recorded.
+
+Three test-invocation defects from the first wiring batch were corrected without touching the driver or frozen files:
+(1) golden soak --start truncation (above); (2) invalid CostComponent labels ('UNCALIBRATED'/'DECLARED' are not in
+LABELS=('MEASURED','PROXY','UNKNOWN')) — the session cost_bridge refusal test now uses missing estimates, requiring no
+unverified enum values, while the component-level proxy gate remains covered by tests/test_batch18_cost_model.py and
+tests/test_batch19_cost_bridge.py; (3) int() on a pandas Series in test_signal_matches_definition — removed, the
+explicit per-column loop is authoritative.
 
 ## 9. Secondary-task blockers
 

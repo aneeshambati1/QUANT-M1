@@ -15,6 +15,12 @@ the result is marked solver_ok=False and current weights are returned.
 
 MANDATE: max_gross is a CEILING in (0, 1]; it is not an investment target and
 can never authorise leverage. cash_frac is always 1 - invested_frac.
+
+ADDITIVE (owner-approved, F2 Option 1): optional per-asset upper `bounds`.
+When bounds is None (default) every code path is byte-for-byte identical to
+the pre-bounds solver. When provided, bounds bind the SOLVED weights inside
+the solver's own validation (no post-hoc mutation). Holding must remain
+feasible under bounds; otherwise the solver fails closed.
 """
 from __future__ import annotations
 
@@ -67,7 +73,7 @@ class CostAwareResult:
 def solve_cost_aware(expected_returns, cov, current_weights, cost_bps,
                      *, risk_aversion: float = 1.0, band_frac=None,
                      max_gross: float = 1.0, tol: float = 1e-8,
-                     max_iter: int = 1000) -> CostAwareResult:
+                     max_iter: int = 1000, bounds=None) -> CostAwareResult:
     if minimize is None:
         raise OptimizationError("scipy required")
     mu = np.asarray(expected_returns, dtype=float)
@@ -92,6 +98,15 @@ def solve_cost_aware(expected_returns, cov, current_weights, cost_bps,
     if np.any(w0 < -tol) or w0.sum() > max_gross + tol:
         raise OptimizationError("current_weights must be feasible")
 
+    # ADDITIVE per-asset upper bounds. None -> unchanged legacy behavior.
+    ub = None
+    if bounds is not None:
+        ub = np.asarray(bounds, dtype=float)
+        if ub.shape != (n,) or not np.all(np.isfinite(ub)) or np.any(ub < 0):
+            raise OptimizationError("bounds must be finite non-negative 1D of length n")
+        if np.any(w0 > ub + tol):
+            raise OptimizationError("current_weights must be feasible under bounds")
+
     C = 0.5 * (C + C.T)
     me = float(np.linalg.eigvalsh(C).min())
     if me < 0.0:
@@ -114,10 +129,13 @@ def solve_cost_aware(expected_returns, cov, current_weights, cost_bps,
         {"type": "ineq", "fun": lambda x: x[n:] + x[:n] - w0,
          "jac": lambda x: np.hstack([I, I])},
     ]
-    bounds = [(0.0, None)] * n + [(0.0, None)] * n
+    if ub is None:
+        solver_bounds = [(0.0, None)] * n + [(0.0, None)] * n
+    else:
+        solver_bounds = [(0.0, float(ub[i])) for i in range(n)] + [(0.0, None)] * n
     x0 = np.concatenate([np.clip(w0, 0, None), np.zeros(n)])
 
-    res = minimize(obj, x0, jac=grad, method="SLSQP", bounds=bounds,
+    res = minimize(obj, x0, jac=grad, method="SLSQP", bounds=solver_bounds,
                    constraints=cons, options={"maxiter": max_iter, "ftol": 1e-12})
 
     hold_obj = float(-mu @ w0 + 0.5 * risk_aversion * (w0 @ C @ w0))
@@ -125,6 +143,8 @@ def solve_cost_aware(expected_returns, cov, current_weights, cost_bps,
     trades = w - w0
     feasible = (w.sum() <= max_gross + 1e-6 and np.all(w >= -1e-6)
                 and np.all(np.isfinite(w)))
+    if ub is not None:
+        feasible = bool(feasible and np.all(w <= ub + 1e-6))
     improved = obj(np.concatenate([w, np.abs(trades)])) <= hold_obj + 1e-7
     ok = bool(res.success) and feasible and improved
 

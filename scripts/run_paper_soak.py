@@ -8,6 +8,11 @@ WHAT THIS DOES
   allocator and the EXISTING Risk Kernel. No policy edit, no research_mode
   override, no fabricated inputs.
 
+EFFICIENCY
+  Each symbol is extracted from Dolt ONCE. Per-day measurements slice the
+  in-memory rows strictly at the information cutoff, so causality is preserved
+  without spawning a subprocess per symbol per day.
+
 WHAT THIS DOES NOT DO
   - Does NOT grant authority. Trackers still start in probation; earning
     authority requires matured paired outcomes with confirmed fills.
@@ -68,18 +73,26 @@ def _now() -> str:
     return datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
 
 
-def build_close_panel(symbols, start, end, *, db_path):
+def load_all_rows(symbols, start, end, *, db_path):
+    """One extraction per symbol. Returns {symbol: (dates, rows)} sorted asc."""
+    out = {}
+    for s in symbols:
+        rows = load_dolt_rows(s, start, end, db_path=db_path)
+        rows = sorted(rows, key=lambda r: str(r["date"])[:10])
+        dates = [str(r["date"])[:10] for r in rows]
+        out[s] = (dates, rows)
+    return out
+
+
+def build_close_panel(bundle):
     """Close panel from RAW Dolt prices. Signals using this are PRICE returns.
 
     Dividend/split adjustment is deliberately NOT applied here; total-return
-    construction is a separate, point-in-time task. This limitation is recorded
-    in the report.
+    construction is a separate, point-in-time task. Recorded as a limitation.
     """
     series = {}
-    for s in symbols:
-        rows = load_dolt_rows(s, start, end, db_path=db_path)
-        idx = pd.DatetimeIndex([pd.Timestamp(str(r["date"])[:10]) for r in rows])
-        idx = idx.tz_localize("UTC")
+    for s, (dates, rows) in bundle.items():
+        idx = pd.DatetimeIndex([pd.Timestamp(d) for d in dates]).tz_localize("UTC")
         series[s] = pd.Series([float(r["close"]) for r in rows], index=idx)
     panel = pd.DataFrame(series).sort_index()
     if panel.empty:
@@ -108,13 +121,17 @@ def main() -> None:
     args = ap.parse_args()
 
     symbols = [s.strip() for s in args.symbols.split(",") if s.strip()]
-    panel = build_close_panel(symbols, args.start, args.end, db_path=args.db_path)
+    print(f"extracting {len(symbols)} symbols from dolt (one query each)...",
+          flush=True)
+    bundle = load_all_rows(symbols, args.start, args.end, db_path=args.db_path)
+    panel = build_close_panel(bundle)
     n_assets = len(panel.columns)
     syms = list(panel.columns)
     min_history = max(args.cov_window + 1, 22)
     if len(panel) < min_history + 1:
         raise ValueError(f"panel too short: {len(panel)} < {min_history+1}")
     start_idx = max(len(panel) - args.days, min_history)
+    print(f"panel {len(panel)} sessions; simulating {len(panel)-start_idx}", flush=True)
 
     workdir = args.workdir or tempfile.mkdtemp(prefix="quant_soak_")
     os.makedirs(workdir, exist_ok=True)
@@ -143,7 +160,6 @@ def main() -> None:
     conservation_violations = 0
     divergence_days = 0
     blocked_without_rule = 0
-    prev_prices = {s: int(round(panel.iloc[start_idx - 1][s] * 100)) for s in syms}
 
     for i in range(start_idx, len(panel)):
         exec_date = panel.index[i]
@@ -163,14 +179,17 @@ def main() -> None:
         avg_corr = float(corr[~np.eye(n_assets, dtype=bool)].mean()) if n_assets > 1 else 0.0
         vol_ann = float(rets.mean(axis=1).std(ddof=1) * math.sqrt(TRADING_DAYS))
 
-        # MEASURED risk inputs at the information cutoff (strictly causal).
+        # MEASURED risk inputs, sliced STRICTLY at the information cutoff.
         cut = info_date.isoformat()
+        cutoff_day = str(info_date.date())
         measurements = {}
         for s in syms:
+            dates, allrows = bundle[s]
+            k = sum(1 for d in dates if d <= cutoff_day)
+            if k < 20:
+                continue
             try:
-                hist = load_dolt_rows(s, args.start, str(info_date.date()),
-                                      db_path=args.db_path)
-                bars = dolt_bars(s, hist, received_at=received)
+                bars = dolt_bars(s, allrows[:k], received_at=received)
                 measurements[s] = measure_risk_inputs(
                     bars, s, cut, lag_basis="NOT_OBSERVED")
             except Exception:
@@ -243,7 +262,6 @@ def main() -> None:
             "filled_orders": rep.filled_orders,
             "blocked": rep.blocked, "note": rep.note,
         })
-        prev_prices = prices
 
     daily = pd.DataFrame(rows).set_index("date")
     if daily.empty:

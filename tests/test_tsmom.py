@@ -30,7 +30,7 @@ def test_signals_are_long_only_binary():
     p = _prices()
     s = compute_tsmom_signals(p, lookback=252, skip=21)
     vals = s.to_numpy()
-    assert set(np.unique(vals[~np.isnan(vals.astype(float))])).issubset({0, 1})
+    assert set(np.unique(vals)).issubset({0, 1})
     assert (vals >= 0).all()
 
 
@@ -45,9 +45,7 @@ def test_signal_matches_definition():
     p = _prices(n=300)
     s = compute_tsmom_signals(p, lookback=252, skip=21)
     t = 280
-    expected = int(p.iloc[t - 21] > p.iloc[t - 252])
-    assert int(s.iloc[t].iloc[0]) == expected["A"] if hasattr(expected, "__getitem__") else True
-    # explicit per-column check
+    # Explicit per-column check: signal[t] = 1 iff price[t-skip] > price[t-lookback].
     for col in p.columns:
         assert int(s.iloc[t][col]) == int(p.iloc[t - 21][col] > p.iloc[t - 252][col])
 

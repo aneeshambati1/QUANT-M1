@@ -27,6 +27,17 @@ WHAT THIS DOES NOT DO
   - Does NOT promote feed_scope. Dolt provenance is undocumented -> UNKNOWN.
   - Does NOT claim profitability. A short soak has negligible statistical power.
 
+DRIVER FIXES (owner-approved, additive; cycle.py / paper_loop.py byte-identical)
+  F5  cost_bps is bound into the injected allocator via functools.partial so the
+      optimizer assumption and the execution charge move together with --cost-bps.
+  F7  model_signals are passed as 1D arrays in sorted-symbol order (not dicts),
+      removing the latent dict->TypeError trap that would surface once authority
+      is positive. Pre-signature the authority gate precedes blending, so OFF-path
+      output is unchanged.
+  F3  explicit symbol-identity verification against sorted(prices.keys()).
+  Opt-in --hierarchical routes through orchestrator.hierarchical_session (F2
+      Option 1). Default OFF reproduces evidence/paper_soak_v1.json exactly.
+
 PRE-REGISTERED SUCCESS CRITERIA (operational, NOT P&L)
   1. zero accounting-conservation violations
   2. zero unresolved execution divergence
@@ -48,6 +59,7 @@ import os
 import sys
 import tempfile
 from datetime import datetime, timezone
+from functools import partial
 
 import numpy as np
 import pandas as pd
@@ -61,7 +73,9 @@ from quant_m1.meta.contribution import ContributionTracker
 from quant_m1.meta.maturity import MaturityQueue
 from quant_m1.allocate.cost_aware import cost_aware_allocator
 from quant_m1.orchestrator.paper_loop import run_paper_session
+from quant_m1.orchestrator.hierarchical_session import HierarchicalSessionAllocator
 from quant_m1.portfolio.covariance import ledoit_wolf_constant_correlation
+from quant_m1.portfolio.reserve import ReservePolicy
 from quant_m1.data.adapters.dolt_equities import load_dolt_rows, dolt_bars
 from quant_m1.data.risk_inputs import measure_risk_inputs
 from quant_m1.data.liquidity_state import derive_liquidity_state, DAILY_TAU_SECS
@@ -125,6 +139,12 @@ def main() -> None:
     ap.add_argument("--tau-data-secs", type=int, default=DAILY_TAU_SECS)
     ap.add_argument("--workdir", default=None)
     ap.add_argument("--json-out", default=None)
+    ap.add_argument("--hierarchical", action="store_true",
+                    help="Opt-in hierarchical Core/Tactical/Reserve path (default OFF).")
+    ap.add_argument("--core-weights", default=None,
+                    help="Comma-separated Core policy weights aligned to sorted symbols. "
+                         "Required for --hierarchical; absent -> fail closed to cash.")
+    ap.add_argument("--reserve-floor-frac", type=float, default=0.0)
     args = ap.parse_args()
 
     symbols = [s.strip() for s in args.symbols.split(",") if s.strip()]
@@ -139,6 +159,12 @@ def main() -> None:
         raise ValueError(f"panel too short: {len(panel)} < {min_history+1}")
     start_idx = max(len(panel) - args.days, min_history)
     print(f"panel {len(panel)} sessions; simulating {len(panel)-start_idx}", flush=True)
+
+    core_weights = None
+    if args.core_weights is not None:
+        core_weights = np.array([float(x) for x in args.core_weights.split(",")], dtype=float)
+        if core_weights.size != n_assets:
+            raise ValueError("--core-weights length must equal number of sorted symbols")
 
     workdir = args.workdir or tempfile.mkdtemp(prefix="quant_soak_")
     os.makedirs(workdir, exist_ok=True)
@@ -167,6 +193,7 @@ def main() -> None:
     conservation_violations = 0
     divergence_days = 0
     blocked_without_rule = 0
+    hier_refusals: list[dict] = []
 
     for i in range(start_idx, len(panel)):
         exec_date = panel.index[i]
@@ -250,25 +277,53 @@ def main() -> None:
 
         mom = panel[syms].iloc[i - 21:i].pct_change(fill_method=None).sum()
         rev = -panel[syms].iloc[i - 5:i].pct_change(fill_method=None).sum()
+        # F7: arrays in sorted-symbol order (syms is sorted), never dicts.
+        mom_vec = mom.reindex(syms).to_numpy(dtype=float)
+        rev_vec = rev.reindex(syms).to_numpy(dtype=float)
         forecast = {
-            "model_signals": {"momentum_21": mom.to_dict(), "reversal_5": rev.to_dict()},
+            "model_signals": {"momentum_21": mom_vec, "reversal_5": rev_vec},
             "cov": cov, "risk_aversion": args.risk_aversion, "horizon_days": 1,
             "current_weights": np.zeros(n_assets),
             "band_frac": args.band_frac,
         }
+
+        # F3: explicit symbol-identity verification (never length-only).
+        if sorted(prices.keys()) != syms:
+            raise ValueError("soak symbol order does not match sorted price universe")
+
+        # F5: bind cost_bps into the injected allocator so the optimizer
+        # assumption and the execution charge move together with --cost-bps.
+        if args.hierarchical:
+            allocator = HierarchicalSessionAllocator(
+                symbols=syms,
+                core_weights=core_weights,
+                cost_bps=args.cost_bps,
+                reserve_policy=ReservePolicy(floor_frac=args.reserve_floor_frac),
+                total_cash_cents=ledger.state.cash_settled + ledger.state.receivable_total(),
+                unsettled_cents=ledger.state.receivable_total(),
+                proposals=(),
+                estimates=None,
+            )
+        else:
+            allocator = partial(cost_aware_allocator, cost_bps=args.cost_bps)
 
         sr = run_paper_session(
             sx, ms, trackers, forecast,
             new_trade_date=ledger.state.trade_date + 1,
             new_mark_wall=int(exec_date.timestamp()) + 1,
             new_marks=prices,
-            allocator=cost_aware_allocator,
+            allocator=allocator,
             min_trade_bps=args.min_trade_bps, cost_bps=args.cost_bps,
             outcome_queue=queue, outcome_store_path=store,
             execution_as_of=exec_date.isoformat(),
             execution_price_source="next_session_close_proxy",
         )
         rep = sr.step
+
+        if args.hierarchical:
+            for r in allocator.refusals:
+                hier_refusals.append({"date": str(exec_date.date()),
+                                      "rule_id": r.rule_id, "detail": r.detail})
 
         nav_now = ledger.state.nav()
         recomputed = (ledger.state.cash_settled + ledger.state.receivable_total()
@@ -336,6 +391,20 @@ def main() -> None:
         "feed_scope_promoted": False,
         "grants_authority": False,
     }
+    if args.hierarchical:
+        report["hierarchical"] = {
+            "enabled": True,
+            "core_weights_declared": core_weights is not None,
+            "refusals": hier_refusals,
+            "note": "Reachable-but-dormant pre-signature: the frozen authority gate "
+                    "in cycle.py precedes the allocator injection point. No trades "
+                    "is the honest outcome, not a gap.",
+        }
+        report["limitations"] = report["limitations"] + [
+            "Hierarchical path opt-in; Tactical dormant until sleeve activation is signed.",
+            "cost_bridge estimates not constructed from proxy spreads in this driver "
+            "(measured spreads are a DATA gap); risk-adding cost vectors would refuse.",
+        ]
     text = json.dumps(report, indent=2, sort_keys=True, default=str)
     print(text)
     if args.json_out:

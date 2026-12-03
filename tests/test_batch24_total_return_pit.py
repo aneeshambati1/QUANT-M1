@@ -8,6 +8,7 @@ from quant_m1.data.total_return import (
     build_total_returns, cumulate_total_return,
     DividendEvent, SplitEvent,
     parse_dividend_rows, parse_split_rows,
+    corporate_action_coverage,
 )
 from quant_m1.data.pit_universe import (
     investable_on, parse_symbol_rows, build_bar_dates,
@@ -213,6 +214,55 @@ class TestParsers:
         r = build_total_returns("AAPL", c, d, splits=splits)
         assert r[0] == pytest.approx((129.04 * 4.0) / 499.23 - 1.0)
         assert abs(r[0]) < 0.05  # NOT -0.75
+
+
+class TestCorporateActionCoverage:
+    """The trailing-window drop is now REPORTED, never silent (owner option b).
+
+    Returns are byte-identical to before; only the disclosure is additive.
+    """
+
+    def test_in_window_events_complete(self):
+        d = ["2026-01-02", "2026-01-05"]
+        dv = [DividendEvent("X", "2026-01-03", 1.0)]
+        cov = corporate_action_coverage("X", d, dividends=dv)
+        assert cov["complete"] is True
+        assert cov["n_dividends_unapplied"] == 0
+        assert cov["grants_authority"] is False
+
+    def test_event_after_last_bar_is_reported_not_silent(self):
+        d = ["2026-01-02", "2026-01-05"]
+        dv = [DividendEvent("X", "2026-02-01", 2.0)]
+        cov = corporate_action_coverage("X", d, dividends=dv)
+        assert cov["complete"] is False
+        assert cov["n_dividends_unapplied"] == 1
+        assert cov["dividends_unapplied"] == [("2026-02-01", 2.0)]
+
+    def test_split_after_last_bar_is_reported(self):
+        d = ["2026-01-02", "2026-01-05"]
+        sp = [SplitEvent("X", "2026-03-01", 4.0)]
+        cov = corporate_action_coverage("X", d, splits=sp)
+        assert cov["n_splits_unapplied"] == 1
+        assert cov["splits_unapplied"] == [("2026-03-01", 4.0)]
+
+    def test_returns_unchanged_by_disclosure(self):
+        c = [100.0, 102.0]
+        d = ["2026-01-02", "2026-01-05"]
+        future = [DividendEvent("X", "2026-02-01", 2.0)]
+        with_future = build_total_returns("X", c, d, dividends=future)
+        without = build_total_returns("X", c, d)
+        assert np.allclose(with_future, without)
+
+    def test_other_symbol_events_not_reported(self):
+        d = ["2026-01-02", "2026-01-05"]
+        dv = [DividendEvent("Y", "2026-02-01", 2.0)]
+        cov = corporate_action_coverage("X", d, dividends=dv)
+        assert cov["complete"] is True
+
+    def test_empty_window_not_complete(self):
+        cov = corporate_action_coverage("X", [])
+        assert cov["complete"] is False
+        assert cov["n_dates"] == 0
 
 
 class TestPITUniverse:

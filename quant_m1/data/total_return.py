@@ -183,55 +183,140 @@ def cumulate_total_return(
     }
 
 
+# ---------------------------------------------------------------------------
+# Corporate-action row parsing. Schemas ATTESTED against the LOCAL Dolt clone
+# (/content/stocks) on 2026-12-03:
+#
+#   DESCRIBE split;
+#     act_symbol  varchar(64)   NO  PRI
+#     ex_date     date          NO  PRI
+#     to_factor   decimal(10,5) YES
+#     for_factor  decimal(10,5) YES
+#   SHOW CREATE TABLE split;  PRIMARY KEY (act_symbol, ex_date)
+#   AAPL rows: 2014-06-09 to=7.00000 for=1.00000
+#              2020-08-31 to=4.00000 for=1.00000
+#
+#   DESCRIBE dividend;
+#     act_symbol  varchar(64)   NO  PRI
+#     ex_date     date          NO  PRI
+#     amount      decimal(10,5) YES
+#
+# ratio = to_factor / for_factor (new shares per old share). A 4:1 split has
+# to_factor=4, for_factor=1 -> ratio 4.0. A 1-for-5 reverse split has
+# to_factor=1, for_factor=5 -> ratio 0.2.
+#
+# FAIL-CLOSED CONTRACT (owner directive): these parsers accept EXACTLY the
+# attested column set and RAISE on anything else. They never skip a row, never
+# fall back to an alternative layout, and never coerce a missing value to zero.
+# A silently skipped 4:1 split becomes a -75% "return" and poisons every
+# downstream statistic. The previous three-layout guesser is REMOVED.
+# ---------------------------------------------------------------------------
+
+SPLIT_COLUMNS = ("act_symbol", "ex_date", "to_factor", "for_factor")
+DIVIDEND_COLUMNS = ("act_symbol", "ex_date", "amount")
+
+
+def _require_columns(row, expected, *, table, idx):
+    if not isinstance(row, Mapping):
+        raise ValueError(
+            f"{table} row {idx}: expected a mapping, got {type(row).__name__}")
+    keys = set(row.keys())
+    want = set(expected)
+    missing = sorted(want - keys)
+    extra = sorted(keys - want)
+    if missing or extra:
+        raise ValueError(
+            f"{table} row {idx}: schema mismatch; missing={missing} "
+            f"unexpected={extra}; expected exactly {list(expected)} "
+            f"(attested local schema)")
+
+
+def _parse_date(value, *, table, idx, field):
+    if value is None:
+        raise ValueError(f"{table} row {idx}: {field} is NULL")
+    s = str(value).strip()[:10]
+    if len(s) != 10 or s[4] != "-" or s[7] != "-":
+        raise ValueError(f"{table} row {idx}: {field}={value!r} is not YYYY-MM-DD")
+    try:
+        y, m, d = int(s[:4]), int(s[5:7]), int(s[8:10])
+    except ValueError as exc:
+        raise ValueError(f"{table} row {idx}: {field}={value!r} not a date") from exc
+    if not (1 <= m <= 12 and 1 <= d <= 31 and y >= 1900):
+        raise ValueError(f"{table} row {idx}: {field}={value!r} out of range")
+    return s
+
+
+def _parse_symbol(value, *, table, idx):
+    if value is None:
+        raise ValueError(f"{table} row {idx}: act_symbol is NULL")
+    sym = str(value).strip()
+    if not sym:
+        raise ValueError(f"{table} row {idx}: act_symbol is empty")
+    return sym
+
+
+def _parse_number(value, *, table, idx, field):
+    if value is None:
+        raise ValueError(
+            f"{table} row {idx}: {field} is NULL (never defaulted to zero)")
+    try:
+        x = float(value)
+    except (TypeError, ValueError) as exc:
+        raise ValueError(f"{table} row {idx}: {field}={value!r} not numeric") from exc
+    if not math.isfinite(x):
+        raise ValueError(f"{table} row {idx}: {field}={value!r} not finite")
+    return x
+
+
 def parse_dividend_rows(rows: Iterable[Mapping]) -> list[DividendEvent]:
-    """Parse Dolt `dividend` table rows. Schema: act_symbol, ex_date, amount."""
-    out = []
-    for r in rows:
-        sym = str(r.get("act_symbol", "")).strip()
-        if not sym:
-            continue
-        ex = str(r.get("ex_date", ""))[:10]
-        amt = r.get("amount")
-        if not ex or amt is None:
-            continue
-        a = float(amt)
-        if not math.isfinite(a) or a < 0:
-            continue
-        out.append(DividendEvent(symbol=sym, ex_date=ex, amount=a))
+    """Parse Dolt `dividend` rows. ATTESTED schema: act_symbol, ex_date, amount.
+
+    RAISES on any schema mismatch, NULL, non-finite or negative amount, or
+    malformed date. Never skips a row. Duplicate (symbol, ex_date) keys are a
+    primary-key violation in the source table and therefore also raise.
+    """
+    out: list[DividendEvent] = []
+    seen: set = set()
+    for idx, r in enumerate(rows):
+        _require_columns(r, DIVIDEND_COLUMNS, table="dividend", idx=idx)
+        sym = _parse_symbol(r["act_symbol"], table="dividend", idx=idx)
+        ex = _parse_date(r["ex_date"], table="dividend", idx=idx, field="ex_date")
+        amt = _parse_number(r["amount"], table="dividend", idx=idx, field="amount")
+        if amt < 0:
+            raise ValueError(f"dividend row {idx}: amount={amt} is negative")
+        key = (sym, ex)
+        if key in seen:
+            raise ValueError(f"dividend row {idx}: duplicate primary key {key}")
+        seen.add(key)
+        out.append(DividendEvent(symbol=sym, ex_date=ex, amount=amt))
     return out
 
 
 def parse_split_rows(rows: Iterable[Mapping]) -> list[SplitEvent]:
-    """Parse Dolt `split` table rows. SCHEMA UNVERIFIED — see notes.
+    """Parse Dolt `split` rows. ATTESTED schema: act_symbol, ex_date, to_factor,
+    for_factor. ratio = to_factor / for_factor.
 
-    Tries common layouts:
-      (act_symbol, date, split_from, split_to)  ratio = split_to/split_from
-      (act_symbol, ex_date, ratio)              direct ratio
-      (act_symbol, date, numerator, denominator) ratio = numerator/denominator
-
-    Raises if no layout matches. This is the version-sensitive extraction layer;
-    verify against DESCRIBE split before relying on it.
+    RAISES on any schema mismatch, NULL, non-finite or non-positive factor, or
+    malformed date. Never skips a row and never guesses an alternative layout.
+    Duplicate (symbol, ex_date) keys raise (primary-key violation).
     """
-    out = []
-    for r in rows:
-        sym = str(r.get("act_symbol", "")).strip()
-        if not sym:
-            continue
-        date_str = str(r.get("date") or r.get("ex_date") or "")[:10]
-        if not date_str:
-            continue
-        ratio = None
-        if "split_from" in r and "split_to" in r:
-            sf, st = float(r["split_from"]), float(r["split_to"])
-            if sf > 0:
-                ratio = st / sf
-        elif "ratio" in r:
-            ratio = float(r["ratio"])
-        elif "numerator" in r and "denominator" in r:
-            num, den = float(r["numerator"]), float(r["denominator"])
-            if den > 0:
-                ratio = num / den
-        if ratio is None or not math.isfinite(ratio) or ratio <= 0:
-            continue
-        out.append(SplitEvent(symbol=sym, date=date_str, ratio=ratio))
+    out: list[SplitEvent] = []
+    seen: set = set()
+    for idx, r in enumerate(rows):
+        _require_columns(r, SPLIT_COLUMNS, table="split", idx=idx)
+        sym = _parse_symbol(r["act_symbol"], table="split", idx=idx)
+        ex = _parse_date(r["ex_date"], table="split", idx=idx, field="ex_date")
+        to_f = _parse_number(r["to_factor"], table="split", idx=idx, field="to_factor")
+        for_f = _parse_number(r["for_factor"], table="split", idx=idx, field="for_factor")
+        if to_f <= 0 or for_f <= 0:
+            raise ValueError(
+                f"split row {idx}: factors must be > 0 (to={to_f}, for={for_f})")
+        ratio = to_f / for_f
+        if not math.isfinite(ratio) or ratio <= 0:
+            raise ValueError(f"split row {idx}: derived ratio={ratio} invalid")
+        key = (sym, ex)
+        if key in seen:
+            raise ValueError(f"split row {idx}: duplicate primary key {key}")
+        seen.add(key)
+        out.append(SplitEvent(symbol=sym, date=ex, ratio=ratio))
     return out

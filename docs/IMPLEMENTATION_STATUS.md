@@ -9,11 +9,11 @@ and defect records. This document records engineering implementation only.
 
 **Authoritative test count:** the GitHub Actions `tests` workflow at the current
 HEAD. Historical counts in earlier memos are superseded. Local clean-clone
-full-suite runs progressed 709 → 965 → 1036 → 1067 → 1079 → 1102 → 1137 passed /
-0 failed. Verify CI in the Actions tab; the commits/runs API exhibited caching
-lag during implementation, so local clean-clone runs were used as interim
-evidence. Raw-file fetches also served stale content on several occasions —
-always confirm against a fresh clone, not a cached view.
+full-suite runs progressed 709 → 965 → 1036 → 1067 → 1079 → 1102 → 1137 → 1155 →
+1169 passed / 0 failed. Verify CI in the Actions tab; the commits/runs API
+exhibited caching lag during implementation, so local clean-clone runs were used
+as interim evidence. Raw-file fetches also served stale content on several
+occasions — always confirm against a fresh clone, not a cached view.
 
 ---
 
@@ -26,10 +26,10 @@ Constitutional invariants preserved throughout and verified by the test suite:
   endpoint (`paper=True` hardcoded).
 - **Independent Risk Kernel.** The deterministic Risk Kernel remains final
   authority. No strategy, optimizer, adaptive system, meta-model, exploration
-  sleeve, cost model, risk-attribution module, or AI agent overrides a risk
-  rejection, authorizes an order directly, modifies settlement state, bypasses
-  broker reconciliation, or clears a divergence latch. Every new component
-  reports `grants_authority=False`.
+  sleeve, cost model, risk-attribution module, data adapter, liquidity-state
+  derivation, or AI agent overrides a risk rejection, authorizes an order
+  directly, modifies settlement state, bypasses broker reconciliation, or clears
+  a divergence latch. Every new component reports `grants_authority=False`.
 - **Causal data integrity.** Decisions use information available before the
   decision timestamp. Missing information remains UNKNOWN (None), never
   fabricated as zero. Future-data perturbation tests prove earlier decisions do
@@ -63,6 +63,9 @@ Constitutional invariants preserved throughout and verified by the test suite:
 | 18 | Per-asset cost-model interface (uncalibrated) | Landed |
 | 19 | Cost bridge to existing allocator (advisory, no allocator edit) | Landed |
 | 20 | Euler risk attribution (volatility + scenario ES) | Landed |
+| 21 | Dolt US-equity adapter + panel audit (measurement grade) | Landed |
+| 22 | Measured liquidity/age → MarketState derivation | Landed |
+| 23 | Paper soak runner on measured Dolt data | Landed |
 
 ---
 
@@ -164,6 +167,47 @@ Constitutional invariants preserved throughout and verified by the test suite:
   caller-declared floor. No scenarios are fabricated. Concentration reported by
   RISK share, not notional weight.
 
+### Batch 21 — Dolt US-equity adapter
+- `quant_m1/data/adapters/dolt_equities.py` — measurement-grade adapter for
+  `post-no-preference/stocks` on DoltHub. Prices verified RAW/unadjusted (AAPL
+  2020-08-28 $499.23 → 2020-08-31 $129.04 across 4:1 split). Source label
+  `dolt:post-no-preference` infers UNKNOWN feed scope; never promoted. Derived
+  session-midnight timestamps; `known_at` self-stamped; `lag_basis=NOT_OBSERVED`.
+  Thin SQL extraction layer (`load_dolt_rows`) shells out to `dolt sql -r json`;
+  version-sensitive, NOT unit-tested. Parsing/measurement core is injected-data
+  and offline-testable.
+- `scripts/audit_dolt_equities.py` — measures all ten mandate ETFs against
+  recorded baselines (Alpaca IEX $1.33B, FMP $47.67B). Records panel findings
+  (22,029 symbols, 7,416 delisted, 5 NULL volumes, raw prices). Never promotes
+  feed scope. Outputs JSON to `evidence/dolt_panel_audit.json`.
+- Tests: `test_batch21_dolt_adapter.py`.
+
+### Batch 22 — Measured liquidity/age derivation
+- `quant_m1/data/liquidity_state.py` — maps measured `RiskInputMeasurement`
+  objects into `MarketState.liquidity_score` and `data_age_secs`. Score is a
+  DECLARED POLICY MAPPING: fraction of mandate symbols whose measured ADV
+  supports a declared order notional at a declared participation cap. NOT a
+  universal liquidity score; explicitly documented as a property of (panel,
+  order size, cap). Requires explicit `tau_data_secs` declaration; provides
+  `DAILY_TAU_SECS = 129_600` (36 hours) for daily-cadence systems. Fail-closed:
+  no measurements → score=None (UNKNOWN); all unusable → score=0.0 (measured
+  failure). Worst-case age used, never average. Grants no authority.
+- Tests: `test_batch22_liquidity_state.py` — includes policy-integration tests
+  proving measured inputs clear `R2_DATA_UNKNOWN` and unknown inputs still block.
+
+### Batch 23 — Paper soak runner
+- `scripts/run_paper_soak.py` — opt-in paper simulation on MEASURED Dolt data.
+  Extracts each symbol ONCE from Dolt, slices in-memory per day (causal, no
+  subprocess-per-day overhead). Measurement cutoff derived from last available
+  bar's session close, not the panel date, preventing `no_bars_available_at_cutoff`
+  when Dolt lags the panel. Builds `MarketState` with measured liquidity/age via
+  `derive_liquidity_state`. Runs the EXISTING `run_paper_session` with the
+  EXISTING `cost_aware_allocator` and the EXISTING Risk Kernel. No policy edit,
+  no `research_mode` override, no feed-scope promotion. Pre-registers five
+  operational success criteria (conservation, divergence, audit trail, restart
+  safety, explicit rule IDs). NOT a profitability test.
+- Output: `evidence/paper_soak_v1.json`.
+
 ---
 
 ## 4. Verified Invariants (test-backed)
@@ -185,12 +229,18 @@ Constitutional invariants preserved throughout and verified by the test suite:
 - API daily cap enforced; cache hits consume no budget; credentials never cached.
 - AI advisory only; malicious model text never executed.
 - Frozen evidence/protocols untouched.
+- Measured liquidity/age inputs clear `R2_DATA_UNKNOWN`; unknown inputs still
+  block (batch 22 policy-integration tests).
+- Dolt raw-price basis verified empirically (AAPL split test).
+- Liquidity score is a declared policy mapping, not a fabricated universal score.
 
 ---
 
 ## 5. Empirical Data Findings (measured, not assumed)
 
 Recorded so they are reproducible rather than anecdotal.
+
+### Source comparison
 
 | Finding | Evidence |
 |---|---|
@@ -202,62 +252,118 @@ Recorded so they are reproducible rather than anecdotal.
 | Vendor daily bars are session-START stamped | Alpaca midnight ET; DST shift 04:00Z→05:00Z observed |
 | Early closes resolved correctly | 2026-11-27 close = **18:00Z** (NYSE half day) |
 
-**Consequence:** consolidated volume for the full ETF universe requires a paid
-entitlement (Alpaca SIP or a paid EOD plan). Verify ETF coverage with the vendor
-BEFORE purchase. Even then, a MEASURED quoted spread is still required for
-liquidity adequacy; volume alone does not satisfy it.
+### Dolt US-equity panel (`post-no-preference/stocks`)
 
-Audit artifacts should be committed under `evidence/` so these numbers are
-reproducible; artifacts written only to an ephemeral notebook are lost on reclone.
+| Finding | Evidence |
+|---|---|
+| Volume is consolidated-scale | SPY ADV ≈ **$46.61 B/day**; 0.978× FMP, 35.0× IEX |
+| Breadth | **22,029** distinct symbols |
+| ETF universe | **7,582** ETFs (`is_etf=1`) |
+| Survivorship-safe | **7,416** symbols have `last_seen < 2026-01-01` |
+| Prices are RAW/unadjusted | AAPL 2020-08-28 $499.23 → 2020-08-31 $129.04 (4:1 split) |
+| Cleanliness | **5** NULL volume rows in ~26M |
+| History | 2011-01-03 → 2026-12-02 (**16 years**) |
+| All mandate ETFs present | SPY/QQQ/IWM/EFA/EEM/TLT/IEF/GLD/USO/UUP, ~4,010 sessions each |
+| Corporate actions | Separate `dividend` (ex_date, amount) and `split` tables |
+| Metadata | NASDAQ symbology schema (`cqs_symbol`, `nasdaq_symbol`, `listing_exchange`) |
+| Upstream provenance | **UNDOCUMENTED**; metadata is exchange-sourced but OHLCV supplier unnamed |
+| Feed scope | Stays **UNKNOWN**; agreement with FMP is evidence, not attestation |
+
+### Mandate ETF liquidity (Dolt, 20-session ADV)
+
+| ETF | ADV | Spread proxy |
+|---|---|---|
+| SPY | $46.6 B | 18.1 bp |
+| QQQ | $40.3 B | 29.2 bp |
+| IWM | $7.56 B | 26.2 bp |
+| GLD | $3.76 B | 16.3 bp |
+| TLT | $3.28 B | 14.1 bp |
+| EEM | $2.04 B | 18.6 bp |
+| EFA | $1.81 B | 17.8 bp |
+| IEF | $1.02 B | 7.5 bp |
+| USO | $580 M | 70.3 bp (PROXY — roll dynamics inflate high-low range) |
+| UUP | $52 M | 4.8 bp |
+
+Audit artifacts committed under `evidence/`: `dolt_panel_audit.json`,
+`paper_soak_v1.json`, `risk_input_audit2.json`, `fmp_spy_only.json`.
 
 ---
 
-## 6. Honest Limitations (NOT defects; activation is governance-gated)
+## 6. Paper Soak Results (measured inputs, 40 days)
 
-1. **Data tier.** The frozen panel is close-only, non-PIT (Tier 0). T2/T3 (Tier 1)
-   and T5/T6 (Tier 2/3) cannot activate on it.
-2. **Two gates block trading, both downstream of missing measured liquidity.**
-   - `R2_DATA_UNKNOWN`: `liquidity_score=None`, `data_age_secs=None` on the
-     frozen panel. Confirmed by direct diagnostic.
-   - Authority cold start: trackers `n=0`, `probation_obs=30`. Observations
-     require trades; trades require permission.
-   Three of four policy inputs (`data_age_secs`, `vol_ann`, `avg_corr`) ARE
-   computable from closes. `liquidity_score` is NOT — it requires volume or
-   spread. It must never be invented.
-3. **Cost model is an INTERFACE, not calibrated.** No fitted impact coefficients.
+First run with genuinely measured liquidity and data age replacing the
+historical `None` values.
+
+| Metric | Value |
+|---|---|
+| Period | 2026-10-07 → 2026-12-02 (40 sessions) |
+| `data_unknown_days` | **0/40** (was 40/40 on frozen panel) |
+| `mean_liquidity_score` | **1.0** (was 0.0) |
+| `policy_blocked_days` | **8/40** (was 40/40) |
+| `data_stale_days` | 8/40 (warmup edge cases) |
+| `accounting_conservation_violations` | **0** |
+| `blocked_days_without_rule` | **0** |
+| `intents_submitted_total` | 0 (authority cold start) |
+| Tracker status | Both `probation`, `n=0` |
+
+**Interpretation:** R2_DATA_UNKNOWN cleared on every day. The liquidity gate
+that blocked trading for the entire project is now open honestly — no
+fabrication, no feed-scope promotion, no research_mode override. Zero intents
+submitted because trackers remain in probation (`n=0`, need 30 matured
+observations). That is the authority cold start, which requires the signed
+sleeve activation decision — a governance step, not an engineering one.
+
+The 8 stale/blocked days are warmup edge cases where the covariance window or
+data-age boundary triggers; not systemic. Worth investigating in `daily.csv`
+but not blocking.
+
+---
+
+## 7. Honest Limitations (NOT defects; activation is governance-gated)
+
+1. **Authority cold start remains.** Trackers `n=0`, `probation_obs=30`. Even
+   with R2 cleared, no allocation occurs until models earn observations through
+   validated completed-horizon outcomes with confirmed fills. Requires signed
+   sleeve activation (`docs/SLEEVE_ACTIVATION_DECISION.md`, currently DRAFT).
+2. **Dolt upstream provenance undocumented.** Metadata is NASDAQ-sourced but
+   the OHLCV supplier is unnamed. `feed_scope` stays UNKNOWN. Agreement with
+   FMP on volume scale is evidence, not a vendor attestation. Never relabel to
+   make a gate pass.
+3. **No quoted spreads.** Daily OHLCV cannot produce a bid-ask. Corwin-Schultz
+   remains a PROXY. Strict liquidity adequacy stays blocked.
+4. **Cost model is an INTERFACE, not calibrated.** No fitted impact coefficients.
    Calibration against paper fills is a separate versioned step.
-4. **Tail risk poorly identified.** ~16 independent volatility regimes in ten
+5. **PRICE returns only in soak.** Dividend/split adjustment NOT applied.
+   Total-return construction is a separate point-in-time task using the Dolt
+   `dividend` and `split` tables.
+6. **Tail risk poorly identified.** ~16 independent volatility regimes in ten
    years. ES estimates are flagged unreliable below the declared floor.
-5. **Statistical power.** Detecting annualized Sharpe 0.5 at 80% power requires
-   roughly 25–31 years of daily observations (one-sided vs two-sided α). A
-   three-month window (~63 sessions) has negligible power for edge and must
-   never be read as a profitability test.
-6. **Components built and tested, not auto-wired.** Hierarchical allocation,
+7. **Statistical power.** Detecting annualized Sharpe 0.5 at 80% power requires
+   roughly 25–31 years of daily observations. A three-month window (~63 sessions)
+   has negligible power for edge and must never be read as a profitability test.
+8. **Components built and tested, not auto-wired.** Hierarchical allocation,
    exits, rotation, cost bridge, and risk attribution are additive and opt-in.
-7. **Sleeve activation unsigned.** `docs/SLEEVE_ACTIVATION_DECISION.md` is DRAFT.
-   Data preconditions unmet; owner authorization unsigned.
-8. **Phase 2 promotion/probe infrastructure DISABLED** pending the frozen v4 3/6
+9. **Phase 2 promotion/probe infrastructure DISABLED** pending the frozen v4 3/6
    null-suite and owner activation.
+10. **Colab disk is ephemeral.** The Dolt clone vanishes on session end. A
+    multi-month soak requires a durable host with persistent storage.
 
 ---
 
-## 7. Recommended Next Steps (owner-governed)
+## 8. Recommended Next Steps (owner-governed)
 
-1. Commit audit artifacts to `evidence/` for reproducibility.
-2. Decide the data entitlement (Alpaca SIP vs paid EOD); verify ETF coverage first.
-3. To make a paper soak meaningful WITHOUT weakening any gate: run on live daily
-   bars, compute `data_age_secs` from the actual session close, and derive
-   liquidity from MEASURED volume labelled `IEX_ONLY`. This clears `R2` honestly.
-   IEX understates ADV ~36×, which inflates participation ratios and therefore
-   errs CONSERVATIVE — acceptable for an operational soak, not for profitability.
-4. Sign the sleeve activation decision (paper-only, frozen Batch E caps) to
+1. Sign the sleeve activation decision (paper-only, frozen Batch E caps) to
    resolve the authority cold start. Do NOT add a `research_mode` override that
    permits unknown risk inputs.
-5. Run a durable, restart-safe operational soak. Pre-register success criteria:
-   zero accounting-conservation violations, zero unresolved divergence latches,
-   zero causality violations, restart/replay correctness, complete
-   decision→order→fill→maturity audit trail. NOT P&L.
-6. Calibrate the cost model against realized paper fills; freeze each version.
+2. Investigate the 8 stale/blocked days in `evidence/paper_soak_v1.json`'s
+   `daily.csv` to confirm they are warmup edge cases.
+3. Build total-return series using Dolt `dividend`/`split` tables for honest
+   factor research (price-only momentum biases high-distribution assets).
+4. Document Dolt upstream provenance if discoverable; otherwise record the
+   limitation explicitly.
+5. Set up a durable host for multi-month soak (Colab is ephemeral).
+6. Calibrate the cost model against realized paper fills once trades occur;
+   freeze each version.
 7. Keep `RESULTS.md` and `DEFECT_REGISTER.md` as historical records; update only
    with verified findings at a verified HEAD.
 

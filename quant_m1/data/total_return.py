@@ -135,8 +135,22 @@ def build_total_returns(
     return returns
 
 
-def _roll_forward(events: dict[str, float], dates: list[str]) -> dict[str, float]:
-    """Map event dates not in `dates` to the NEXT available date. Conservative."""
+def _roll_forward(
+    events: dict[str, float],
+    dates: list[str],
+    *,
+    unapplied: Optional[list] = None,
+) -> dict[str, float]:
+    """Map event dates not in `dates` to the NEXT available date. Conservative.
+
+    An event dated AFTER the last available bar cannot be applied to any return
+    in this window. That is correct for a trailing window, but it must never be
+    SILENT. When `unapplied` is supplied, each such event is appended as
+    (event_date, value) so the caller can report it explicitly.
+
+    Return values are IDENTICAL with or without `unapplied`; the parameter only
+    records what was previously dropped without trace.
+    """
     if not events:
         return {}
     date_set = set(dates)
@@ -153,8 +167,66 @@ def _roll_forward(events: dict[str, float], dates: list[str]) -> dict[str, float
                     break
             if nxt is not None:
                 rolled[nxt] = rolled.get(nxt, 0.0) + amt
-            # else: event after all data — silently dropped (cannot apply)
+            elif unapplied is not None:
+                # Event lies beyond the observed window: cannot apply, but
+                # record it explicitly rather than dropping it silently.
+                unapplied.append((ed, amt))
     return rolled
+
+
+def corporate_action_coverage(
+    symbol: str,
+    dates: Sequence[str],
+    *,
+    dividends: Iterable[DividendEvent] = (),
+    splits: Iterable[SplitEvent] = (),
+) -> dict:
+    """Report which corporate actions could NOT be applied to this window.
+
+    DIAGNOSTIC ONLY. Does not change any return. Grants no authority.
+
+    An event dated after the last bar is legitimately unapplicable to a trailing
+    window (a future split cannot alter past returns), but silence about it is
+    the same species of failure as a silently skipped split row. This function
+    makes this explicit and auditable.
+
+    Returns counts and the offending (date, value) pairs, plus the window bounds.
+    """
+    ds = [str(d)[:10] for d in dates]
+    if not ds:
+        return {
+            "symbol": symbol, "n_dates": 0, "first_date": None, "last_date": None,
+            "dividends_unapplied": [], "splits_unapplied": [],
+            "n_dividends_unapplied": 0, "n_splits_unapplied": 0,
+            "complete": False, "grants_authority": False,
+        }
+    div_by_date: dict[str, float] = {}
+    for d in dividends:
+        if d.symbol != symbol:
+            continue
+        div_by_date[d.ex_date] = div_by_date.get(d.ex_date, 0.0) + d.amount
+    split_by_date: dict[str, float] = {}
+    for sp in splits:
+        if sp.symbol != symbol:
+            continue
+        split_by_date[sp.date] = sp.ratio
+
+    du: list = []
+    su: list = []
+    _roll_forward(div_by_date, ds, unapplied=du)
+    _roll_forward(split_by_date, ds, unapplied=su)
+    return {
+        "symbol": symbol,
+        "n_dates": len(ds),
+        "first_date": ds[0],
+        "last_date": ds[-1],
+        "dividends_unapplied": sorted(du),
+        "splits_unapplied": sorted(su),
+        "n_dividends_unapplied": len(du),
+        "n_splits_unapplied": len(su),
+        "complete": not du and not su,
+        "grants_authority": False,
+    }
 
 
 def cumulate_total_return(

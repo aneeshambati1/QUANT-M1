@@ -20,10 +20,14 @@ SCALE GUARD
   liquidity floor. It never silently processes the whole panel.
 
 FAIL-CLOSED INVARIANTS
-  - Split schema is UNVERIFIED. parse_split_rows guesses three layouts. If it
-    parses ZERO rows while the panel demonstrably contains splits (AAPL
-    2020-08-31), the run ABORTS. A silently-dropped split turns a 4:1 split
-    into a -75% return and poisons every IC below.
+  - Split/dividend schemas were ATTESTED against the LOCAL clone on 2026-12-03
+    (Batch 26): split(act_symbol, ex_date, to_factor, for_factor) and
+    dividend(act_symbol, ex_date, amount). parse_split_rows / parse_dividend_rows
+    are PINNED to those exact column sets and RAISE on any mismatch; they never
+    skip a row and never guess an alternative layout. The canary guard below is
+    retained as a second, independent check that rows actually arrived. A
+    silently-dropped split turns a 4:1 split into a -75% return and poisons every
+    IC below.
   - No forward return -> no IC. Never imputed.
   - Cross-section below --min-cross-section -> factor reported INSUFFICIENT,
     not scored.
@@ -61,11 +65,12 @@ from quant_m1.data.pit_universe import (
 )
 from quant_m1.research.survivor_factors import load_survivor_factors
 
-# Known split event used as a schema canary. Verified empirically this session.
+# Known split event used as an INDEPENDENT arrival canary. Attested locally
+# 2026-12-03: AAPL 2020-08-31 to_factor=4.00000 for_factor=1.00000.
 SPLIT_CANARY = ("AAPL", "2020-08-31")
 
 CRITERIA = (
-    "split schema verified against known canary before any IC computed",
+    "split rows pinned to attested schema AND canary present before any IC computed",
     "every factor scored against total returns, never price returns",
     "effective breadth reported separately from nominal symbol count",
     "insufficient cross-section reported as INSUFFICIENT, never scored",
@@ -115,9 +120,11 @@ def _effective_breadth(returns_matrix: np.ndarray) -> float:
 
 
 def verify_split_schema(splits: list, *, db_path: str) -> dict:
-    """HARD GUARD. Abort if the split parser found nothing in a panel that
-    provably contains splits. This is the single most dangerous silent failure
-    in the whole pipeline.
+    """HARD GUARD (second layer). The parsers are already pinned to the attested
+    local schema and RAISE on any mismatch. This guard additionally aborts if
+    ZERO rows arrived from a panel that provably contains splits, and checks the
+    AAPL canary ratio. It is the single most dangerous silent failure in the
+    whole pipeline, so it is checked twice by independent mechanisms.
     """
     parsed_syms = {s.symbol for s in splits}
     canary_present = SPLIT_CANARY[0] in parsed_syms
@@ -131,11 +138,22 @@ def verify_split_schema(splits: list, *, db_path: str) -> dict:
     }
     if len(splits) == 0:
         raise RuntimeError(
-            "SPLIT SCHEMA UNVERIFIED: parse_split_rows returned ZERO rows from "
-            "a panel that provably contains splits (AAPL 4:1 on 2020-08-31). "
-            "Running anyway would turn splits into -75% 'returns' and silently "
-            "poison every IC. Fix: run `dolt sql -q \"DESCRIBE split;\"` and "
-            "align parse_split_rows to the real columns."
+            "SPLIT ROWS MISSING: parse_split_rows returned ZERO rows from a "
+            "panel that provably contains splits (AAPL 4:1 on 2020-08-31). The "
+            "parser is pinned to the attested schema, so this indicates an "
+            "extraction problem (empty table read, wrong db_path, or a Dolt "
+            "version change), not a layout guess. Running anyway would turn "
+            "splits into -75% 'returns' and silently poison every IC."
+        )
+    canary = [x for x in splits
+              if x.symbol == SPLIT_CANARY[0] and x.date == SPLIT_CANARY[1]]
+    result["canary_ratio"] = canary[0].ratio if canary else None
+    result["canary_ratio_ok"] = bool(canary and abs(canary[0].ratio - 4.0) < 1e-9)
+    if canary and not result["canary_ratio_ok"]:
+        raise RuntimeError(
+            f"SPLIT CANARY RATIO WRONG: AAPL {SPLIT_CANARY[1]} parsed ratio "
+            f"{canary[0].ratio}, expected 4.0 (to_factor/for_factor). The "
+            "attested layout is to_factor=4, for_factor=1. Refusing to score."
         )
     return result
 
@@ -366,8 +384,10 @@ def main() -> None:
              "construction and MUST NOT be read as results. Real evaluation "
              "needs per-symbol factor exposures (characteristics), which the "
              "CRSP-based survivor file does not contain."),
-            "Split schema UNVERIFIED against DESCRIBE split; canary guard only "
-            "proves rows parsed, not that ratios are correct.",
+            "Split/dividend schemas ATTESTED locally 2026-12-03 and parsers "
+            "PINNED (Batch 26); unrecognized rows RAISE. The canary guard "
+            "additionally verifies the AAPL 4:1 ratio when present. Remaining "
+            "risk is extraction completeness, not layout guessing.",
             "feed_scope UNKNOWN; Dolt OHLCV provenance undocumented.",
             "No quoted spreads; cost model uncalibrated.",
             "Factors selected on CRSP post-2000; this is an out-of-sample "
